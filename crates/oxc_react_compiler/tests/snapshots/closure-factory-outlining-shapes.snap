@@ -1,0 +1,439 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/closure-factory-outlining-shapes.js
+---
+import { c as _c } from "react/compiler-runtime";
+// @enableClosureFactoryOutlining
+// Captured memoized closures that move to factories. Each component renders its
+// closures' results and `name`s, which match the uncompiled source.
+import { useCallback } from "react";
+import { Stringify } from "shared-runtime";
+// `label` is reassigned before `readA` is created, so the factory reads its final value.
+function LetFinalizedBeforeCapture(t0) {
+	const $ = _c(16);
+	const { a, b, flag } = t0;
+	let label;
+	if ($[0] !== flag) {
+		label = "init";
+		if (flag) {
+			label = "changed";
+		}
+		$[0] = flag;
+		$[1] = label;
+	} else {
+		label = $[1];
+	}
+	let t1;
+	if ($[2] !== a || $[3] !== label) {
+		t1 = _temp(a, label);
+		$[2] = a;
+		$[3] = label;
+		$[4] = t1;
+	} else {
+		t1 = $[4];
+	}
+	const readA = t1;
+	let t2;
+	if ($[5] !== b) {
+		t2 = _temp2(b);
+		$[5] = b;
+		$[6] = t2;
+	} else {
+		t2 = $[6];
+	}
+	const readB = t2;
+	let t3;
+	if ($[7] !== readA || $[8] !== readB) {
+		t3 = () => [readA(), readB()];
+		$[7] = readA;
+		$[8] = readB;
+		$[9] = t3;
+	} else {
+		t3 = $[9];
+	}
+	let t4;
+	if ($[10] !== readA.name || $[11] !== readB.name) {
+		t4 = [readA.name, readB.name];
+		$[10] = readA.name;
+		$[11] = readB.name;
+		$[12] = t4;
+	} else {
+		t4 = $[12];
+	}
+	let t5;
+	if ($[13] !== t3 || $[14] !== t4) {
+		t5 = <Stringify read={t3} names={t4} shouldInvokeFns={true} />;
+		$[13] = t3;
+		$[14] = t4;
+		$[15] = t5;
+	} else {
+		t5 = $[15];
+	}
+	return t5;
+}
+function _temp2(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp(a, label) {
+	const readA = () => [a, label];
+	return readA;
+}
+// The scope assigns `readA` directly instead of through a temporary.
+function ConditionalBinding(t0) {
+	const $ = _c(13);
+	const { a, b } = t0;
+	let readA;
+	if ($[0] !== a) {
+		if (a) {
+			readA = _temp3(a);
+		} else {
+			readA = _temp4(a);
+		}
+		$[0] = a;
+		$[1] = readA;
+	} else {
+		readA = $[1];
+	}
+	let t1;
+	if ($[2] !== b) {
+		t1 = _temp5(b);
+		$[2] = b;
+		$[3] = t1;
+	} else {
+		t1 = $[3];
+	}
+	const readB = t1;
+	let t2;
+	if ($[4] !== readA || $[5] !== readB) {
+		t2 = () => [readA(), readB()];
+		$[4] = readA;
+		$[5] = readB;
+		$[6] = t2;
+	} else {
+		t2 = $[6];
+	}
+	let t3;
+	if ($[7] !== readA.name || $[8] !== readB.name) {
+		t3 = [readA.name, readB.name];
+		$[7] = readA.name;
+		$[8] = readB.name;
+		$[9] = t3;
+	} else {
+		t3 = $[9];
+	}
+	let t4;
+	if ($[10] !== t2 || $[11] !== t3) {
+		t4 = <Stringify read={t2} names={t3} shouldInvokeFns={true} />;
+		$[10] = t2;
+		$[11] = t3;
+		$[12] = t4;
+	} else {
+		t4 = $[12];
+	}
+	return t4;
+}
+function _temp5(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp4(a) {
+	const readA = () => [a, "none"];
+	return readA;
+}
+function _temp3(a) {
+	const readA = () => a;
+	return readA;
+}
+// The inner closure writes its own local, and moves with `makeA`.
+function NestedClosure(t0) {
+	const $ = _c(7);
+	const { a, b } = t0;
+	let t1;
+	if ($[0] !== a) {
+		t1 = _temp6(a);
+		$[0] = a;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const makeA = t1;
+	let t2;
+	if ($[2] !== b) {
+		t2 = _temp7(b);
+		$[2] = b;
+		$[3] = t2;
+	} else {
+		t2 = $[3];
+	}
+	const readB = t2;
+	let t3;
+	if ($[4] !== makeA || $[5] !== readB) {
+		t3 = <Stringify read={() => [makeA()(), readB()]} shouldInvokeFns={true} />;
+		$[4] = makeA;
+		$[5] = readB;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	return t3;
+}
+function _temp7(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp6(a) {
+	const makeA = () => {
+		let n = 0;
+		return () => [a, ++n];
+	};
+	return makeA;
+}
+// Closures captured by an object method, and by another captured closure.
+function CapturedByMethodAndClosure(t0) {
+	const $ = _c(9);
+	const { a, b } = t0;
+	let t1;
+	if ($[0] !== a) {
+		const readA = _temp8(a);
+		t1 = _temp9(readA);
+		$[0] = a;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const readTwiceA = t1;
+	let t2;
+	if ($[2] !== b) {
+		t2 = _temp10(b);
+		$[2] = b;
+		$[3] = t2;
+	} else {
+		t2 = $[3];
+	}
+	const readB = t2;
+	let t3;
+	if ($[4] !== readB || $[5] !== readTwiceA) {
+		t3 = { run() {
+			return [readTwiceA(), readB()];
+		} };
+		$[4] = readB;
+		$[5] = readTwiceA;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	const both = t3;
+	let t4;
+	if ($[7] !== both) {
+		t4 = <Stringify read={() => both.run()} shouldInvokeFns={true} />;
+		$[7] = both;
+		$[8] = t4;
+	} else {
+		t4 = $[8];
+	}
+	return t4;
+}
+function _temp10(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp9(readA) {
+	const readTwiceA = () => [readA(), readA()];
+	return readTwiceA;
+}
+function _temp8(a) {
+	const readA = () => a;
+	return readA;
+}
+// Hand-written `useCallback`s and a named function expression.
+function ManualMemoAndNamedFunction(t0) {
+	const $ = _c(13);
+	const { a, b } = t0;
+	let t1;
+	if ($[0] !== a) {
+		t1 = _temp11(a);
+		$[0] = a;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const readA = t1;
+	let t2;
+	if ($[2] !== b) {
+		t2 = _readNamedB(b);
+		$[2] = b;
+		$[3] = t2;
+	} else {
+		t2 = $[3];
+	}
+	const readB = t2;
+	let t3;
+	if ($[4] !== readA || $[5] !== readB) {
+		t3 = () => [readA(), readB()];
+		$[4] = readA;
+		$[5] = readB;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	const t4 = t3;
+	let t5;
+	if ($[7] !== readA.name || $[8] !== readB.name) {
+		t5 = [readA.name, readB.name];
+		$[7] = readA.name;
+		$[8] = readB.name;
+		$[9] = t5;
+	} else {
+		t5 = $[9];
+	}
+	let t6;
+	if ($[10] !== t4 || $[11] !== t5) {
+		t6 = <Stringify read={t4} names={t5} shouldInvokeFns={true} />;
+		$[10] = t4;
+		$[11] = t5;
+		$[12] = t6;
+	} else {
+		t6 = $[12];
+	}
+	return t6;
+}
+function _readNamedB(b) {
+	return function readNamedB() {
+		return b;
+	};
+}
+function _temp11(a) {
+	return () => a;
+}
+// The factory receives the object itself, so it sees the earlier mutation.
+function MutatedBeforeCapture(t0) {
+	const $ = _c(7);
+	const { a, b } = t0;
+	let t1;
+	if ($[0] !== a) {
+		const box = { value: a };
+		box.value = a + 1;
+		t1 = _temp12(box);
+		$[0] = a;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const readA = t1;
+	let t2;
+	if ($[2] !== b) {
+		t2 = _temp13(b);
+		$[2] = b;
+		$[3] = t2;
+	} else {
+		t2 = $[3];
+	}
+	const readB = t2;
+	let t3;
+	if ($[4] !== readA || $[5] !== readB) {
+		t3 = <Stringify read={() => [readA(), readB()]} shouldInvokeFns={true} />;
+		$[4] = readA;
+		$[5] = readB;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	return t3;
+}
+function _temp13(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp12(box) {
+	const readA = () => box.value;
+	return readA;
+}
+function Component(t0) {
+	const $ = _c(18);
+	const { a, b, flag } = t0;
+	let t1;
+	if ($[0] !== a || $[1] !== b || $[2] !== flag) {
+		t1 = <LetFinalizedBeforeCapture a={a} b={b} flag={flag} />;
+		$[0] = a;
+		$[1] = b;
+		$[2] = flag;
+		$[3] = t1;
+	} else {
+		t1 = $[3];
+	}
+	let t2;
+	let t3;
+	let t4;
+	let t5;
+	let t6;
+	if ($[4] !== a || $[5] !== b) {
+		t2 = <ConditionalBinding a={a} b={b} />;
+		t3 = <NestedClosure a={a} b={b} />;
+		t4 = <CapturedByMethodAndClosure a={a} b={b} />;
+		t5 = <ManualMemoAndNamedFunction a={a} b={b} />;
+		t6 = <MutatedBeforeCapture a={a} b={b} />;
+		$[4] = a;
+		$[5] = b;
+		$[6] = t2;
+		$[7] = t3;
+		$[8] = t4;
+		$[9] = t5;
+		$[10] = t6;
+	} else {
+		t2 = $[6];
+		t3 = $[7];
+		t4 = $[8];
+		t5 = $[9];
+		t6 = $[10];
+	}
+	let t7;
+	if ($[11] !== t1 || $[12] !== t2 || $[13] !== t3 || $[14] !== t4 || $[15] !== t5 || $[16] !== t6) {
+		t7 = <>{t1}{t2}{t3}{t4}{t5}{t6}</>;
+		$[11] = t1;
+		$[12] = t2;
+		$[13] = t3;
+		$[14] = t4;
+		$[15] = t5;
+		$[16] = t6;
+		$[17] = t7;
+	} else {
+		t7 = $[17];
+	}
+	return t7;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		a: 0,
+		b: 0,
+		flag: false
+	}],
+	sequentialRenders: [
+		{
+			a: 0,
+			b: 0,
+			flag: false
+		},
+		{
+			a: 0,
+			b: 0,
+			flag: false
+		},
+		{
+			a: 1,
+			b: 0,
+			flag: false
+		},
+		{
+			a: 1,
+			b: 1,
+			flag: true
+		},
+		{
+			a: 0,
+			b: 0,
+			flag: false
+		}
+	]
+};

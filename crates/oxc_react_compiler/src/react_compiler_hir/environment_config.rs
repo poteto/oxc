@@ -110,6 +110,14 @@ pub struct EnvironmentConfig {
 
     pub enable_function_outlining: bool,
     pub enable_jsx_outlining: bool,
+    /// Oxc-only: emit each memoized closure that another closure captures as a call to a
+    /// module-level factory that receives only the closure's own captured bindings.
+    ///
+    /// Inline, the closures that one render creates share one closure context. A later
+    /// render's context that captures a cached closure keeps the earlier render's context
+    /// alive through it, so updates that alternate between independent dependencies
+    /// retain every earlier render's props until the component unmounts.
+    pub enable_closure_factory_outlining: bool,
     pub assert_valid_mutable_ranges: bool,
     pub throw_unknown_exception_testonly: bool,
     pub enable_custom_type_definition_for_reanimated: bool,
@@ -159,6 +167,7 @@ impl Default for EnvironmentConfig {
             enable_emit_instrument_forget: None,
             enable_function_outlining: true,
             enable_jsx_outlining: false,
+            enable_closure_factory_outlining: false,
             assert_valid_mutable_ranges: false,
             throw_unknown_exception_testonly: false,
             enable_custom_type_definition_for_reanimated: false,

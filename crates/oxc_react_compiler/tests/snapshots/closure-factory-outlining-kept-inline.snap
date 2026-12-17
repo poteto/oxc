@@ -1,0 +1,364 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/closure-factory-outlining-kept-inline.js
+---
+import { c as _c } from "react/compiler-runtime";
+// @enableClosureFactoryOutlining
+// Captured memoized closures that stay inline, because a factory would read a
+// capture before its final value, or because no closure is created at block level.
+// Each component still moves `readB` to a factory.
+import { Stringify } from "shared-runtime";
+// The closure captures its own binding, which is assigned after it is created.
+function SelfReference(t0) {
+	const $ = _c(7);
+	const { a, b } = t0;
+	let count;
+	if ($[0] !== a) {
+		count = (n) => n > 0 ? count(n - 1) : a;
+		$[0] = a;
+		$[1] = count;
+	} else {
+		count = $[1];
+	}
+	let t1;
+	if ($[2] !== b) {
+		t1 = _temp(b);
+		$[2] = b;
+		$[3] = t1;
+	} else {
+		t1 = $[3];
+	}
+	const readB = t1;
+	let t2;
+	if ($[4] !== count || $[5] !== readB) {
+		t2 = <Stringify read={() => [count(2), readB()]} shouldInvokeFns={true} />;
+		$[4] = count;
+		$[5] = readB;
+		$[6] = t2;
+	} else {
+		t2 = $[6];
+	}
+	return t2;
+}
+function _temp(b) {
+	const readB = () => b;
+	return readB;
+}
+// `first` captures `readB`, which is declared after it.
+function ForwardReference(t0) {
+	const $ = _c(7);
+	const { a, b } = t0;
+	let first;
+	let readB;
+	if ($[0] !== a || $[1] !== b) {
+		first = () => [a, readB()];
+		readB = _temp2(b);
+		$[0] = a;
+		$[1] = b;
+		$[2] = first;
+		$[3] = readB;
+	} else {
+		first = $[2];
+		readB = $[3];
+	}
+	let t1;
+	if ($[4] !== first || $[5] !== readB) {
+		t1 = <Stringify read={() => [first(), readB()]} shouldInvokeFns={true} />;
+		$[4] = first;
+		$[5] = readB;
+		$[6] = t1;
+	} else {
+		t1 = $[6];
+	}
+	return t1;
+}
+function _temp2(b) {
+	const readB = () => b;
+	return readB;
+}
+// `label` is reassigned after `readA` is created.
+function LetWrittenAfterCapture(t0) {
+	const $ = _c(7);
+	const { a, b } = t0;
+	let readA;
+	if ($[0] !== a) {
+		let label = "init";
+		readA = () => [a, label];
+		label = "after";
+		$[0] = a;
+		$[1] = readA;
+	} else {
+		readA = $[1];
+	}
+	let t1;
+	if ($[2] !== b) {
+		t1 = _temp3(b);
+		$[2] = b;
+		$[3] = t1;
+	} else {
+		t1 = $[3];
+	}
+	const readB = t1;
+	let t2;
+	if ($[4] !== readA || $[5] !== readB) {
+		t2 = <Stringify read={() => [readA(), readB()]} shouldInvokeFns={true} />;
+		$[4] = readA;
+		$[5] = readB;
+		$[6] = t2;
+	} else {
+		t2 = $[6];
+	}
+	return t2;
+}
+function _temp3(b) {
+	const readB = () => b;
+	return readB;
+}
+// A closure writes `x`.
+function WrittenByClosure(t0) {
+	const $ = _c(10);
+	const { a, b } = t0;
+	let x;
+	if ($[0] !== a || $[1] !== b) {
+		x = a;
+		const setX = () => {
+			x = b;
+		};
+		setX();
+		$[0] = a;
+		$[1] = b;
+		$[2] = x;
+	} else {
+		x = $[2];
+	}
+	let t1;
+	if ($[3] !== x) {
+		t1 = () => x;
+		$[3] = x;
+		$[4] = t1;
+	} else {
+		t1 = $[4];
+	}
+	const readX = t1;
+	let t2;
+	if ($[5] !== b) {
+		t2 = _temp4(b);
+		$[5] = b;
+		$[6] = t2;
+	} else {
+		t2 = $[6];
+	}
+	const readB = t2;
+	let t3;
+	if ($[7] !== readB || $[8] !== readX) {
+		t3 = <Stringify read={() => [readX(), readB()]} shouldInvokeFns={true} />;
+		$[7] = readB;
+		$[8] = readX;
+		$[9] = t3;
+	} else {
+		t3 = $[9];
+	}
+	return t3;
+}
+function _temp4(b) {
+	const readB = () => b;
+	return readB;
+}
+// Closures created in a loop.
+function CreatedInLoop(t0) {
+	const $ = _c(7);
+	const { items, b } = t0;
+	let fns;
+	if ($[0] !== items) {
+		fns = [];
+		for (const x of items) {
+			const f = () => x;
+			fns.push(() => f());
+		}
+		$[0] = items;
+		$[1] = fns;
+	} else {
+		fns = $[1];
+	}
+	let t1;
+	if ($[2] !== b) {
+		t1 = _temp6(b);
+		$[2] = b;
+		$[3] = t1;
+	} else {
+		t1 = $[3];
+	}
+	const readB = t1;
+	let t2;
+	if ($[4] !== fns || $[5] !== readB) {
+		t2 = <Stringify read={() => [fns.map(_temp5), readB()]} shouldInvokeFns={true} />;
+		$[4] = fns;
+		$[5] = readB;
+		$[6] = t2;
+	} else {
+		t2 = $[6];
+	}
+	return t2;
+}
+function _temp6(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp5(g) {
+	return g();
+}
+// Object methods and closures selected by a conditional expression are not
+// outlined.
+function MethodsAndConditional(t0) {
+	const $ = _c(11);
+	const { a, b, flag } = t0;
+	let t1;
+	if ($[0] !== a) {
+		t1 = { read() {
+			return a;
+		} };
+		$[0] = a;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const objA = t1;
+	let t2;
+	if ($[2] !== a || $[3] !== flag) {
+		t2 = flag ? () => a : () => -a;
+		$[2] = a;
+		$[3] = flag;
+		$[4] = t2;
+	} else {
+		t2 = $[4];
+	}
+	const readA = t2;
+	let t3;
+	if ($[5] !== b) {
+		t3 = _temp7(b);
+		$[5] = b;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	const readB = t3;
+	let t4;
+	if ($[7] !== objA || $[8] !== readA || $[9] !== readB) {
+		t4 = <Stringify read={() => [
+			objA.read(),
+			readA(),
+			readB()
+		]} shouldInvokeFns={true} />;
+		$[7] = objA;
+		$[8] = readA;
+		$[9] = readB;
+		$[10] = t4;
+	} else {
+		t4 = $[10];
+	}
+	return t4;
+}
+function _temp7(b) {
+	const readB = () => b;
+	return readB;
+}
+function Component(t0) {
+	const $ = _c(20);
+	const { a, b, flag, items } = t0;
+	let t1;
+	let t2;
+	let t3;
+	let t4;
+	if ($[0] !== a || $[1] !== b) {
+		t1 = <SelfReference a={a} b={b} />;
+		t2 = <ForwardReference a={a} b={b} />;
+		t3 = <LetWrittenAfterCapture a={a} b={b} />;
+		t4 = <WrittenByClosure a={a} b={b} />;
+		$[0] = a;
+		$[1] = b;
+		$[2] = t1;
+		$[3] = t2;
+		$[4] = t3;
+		$[5] = t4;
+	} else {
+		t1 = $[2];
+		t2 = $[3];
+		t3 = $[4];
+		t4 = $[5];
+	}
+	let t5;
+	if ($[6] !== b || $[7] !== items) {
+		t5 = <CreatedInLoop items={items} b={b} />;
+		$[6] = b;
+		$[7] = items;
+		$[8] = t5;
+	} else {
+		t5 = $[8];
+	}
+	let t6;
+	if ($[9] !== a || $[10] !== b || $[11] !== flag) {
+		t6 = <MethodsAndConditional a={a} b={b} flag={flag} />;
+		$[9] = a;
+		$[10] = b;
+		$[11] = flag;
+		$[12] = t6;
+	} else {
+		t6 = $[12];
+	}
+	let t7;
+	if ($[13] !== t1 || $[14] !== t2 || $[15] !== t3 || $[16] !== t4 || $[17] !== t5 || $[18] !== t6) {
+		t7 = <>{t1}{t2}{t3}{t4}{t5}{t6}</>;
+		$[13] = t1;
+		$[14] = t2;
+		$[15] = t3;
+		$[16] = t4;
+		$[17] = t5;
+		$[18] = t6;
+		$[19] = t7;
+	} else {
+		t7 = $[19];
+	}
+	return t7;
+}
+const items = [1, 2];
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		a: 0,
+		b: 0,
+		flag: false,
+		items
+	}],
+	sequentialRenders: [
+		{
+			a: 0,
+			b: 0,
+			flag: false,
+			items
+		},
+		{
+			a: 0,
+			b: 0,
+			flag: false,
+			items
+		},
+		{
+			a: 1,
+			b: 0,
+			flag: false,
+			items
+		},
+		{
+			a: 1,
+			b: 1,
+			flag: true,
+			items
+		},
+		{
+			a: 0,
+			b: 0,
+			flag: false,
+			items
+		}
+	]
+};

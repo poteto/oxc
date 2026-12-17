@@ -1,0 +1,52 @@
+## Code
+
+import { c as _c } from "react/compiler-runtime";
+import { jsx as _jsx } from "react/jsx-runtime";
+export function Comp(t0) {
+	const $ = _c(7);
+	const { a, b } = t0;
+	let t1;
+	if ($[0] !== a) {
+		t1 = _temp(a);
+		$[0] = a;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const readA = t1;
+	let t2;
+	if ($[2] !== b) {
+		t2 = _temp2(b);
+		$[2] = b;
+		$[3] = t2;
+	} else {
+		t2 = $[3];
+	}
+	const readB = t2;
+	let t3;
+	if ($[4] !== readA || $[5] !== readB) {
+		t3 = /* @__PURE__ */ _jsx("button", { onClick: () => [readA(), readB()] });
+		$[4] = readA;
+		$[5] = readB;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	return t3;
+}
+function _temp2(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp(a) {
+	const readA = () => a;
+	return readA;
+}
+
+## Errors
+
+(none)
+
+## Fatal
+
+false

@@ -234,6 +234,13 @@ export interface ReactCompilerEnvironmentOptions {
   enableTransitivelyFreezeFunctionExpressions?: boolean
   enableFunctionOutlining?: boolean
   enableJsxOutlining?: boolean
+  /**
+   * Oxc-only: create each memoized closure that another closure captures through a
+   * module-level factory, so cached closures do not retain earlier renders' values.
+   *
+   * @default false
+   */
+  enableClosureFactoryOutlining?: boolean
   assertValidMutableRanges?: boolean
   enableCustomTypeDefinitionForReanimated?: boolean
   enableTreatRefLikeIdentifiersAsRefs?: boolean

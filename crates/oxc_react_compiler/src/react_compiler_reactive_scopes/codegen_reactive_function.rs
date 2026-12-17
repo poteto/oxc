@@ -15,12 +15,16 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use crate::diagnostics;
+use crate::react_compiler::entrypoint::compile_result::{CodegenFunction, OutlinedFunction};
 use crate::react_compiler_hir::ArrayElement;
 use crate::react_compiler_hir::ArrayPattern;
 use crate::react_compiler_hir::BlockId;
 use crate::react_compiler_hir::DeclarationId;
+use crate::react_compiler_hir::EvaluationOrder;
 use crate::react_compiler_hir::FunctionExpressionType;
+use crate::react_compiler_hir::FunctionId;
 use crate::react_compiler_hir::IdentifierId;
+use crate::react_compiler_hir::IdentifierName;
 use crate::react_compiler_hir::InstructionKind;
 use crate::react_compiler_hir::InstructionValue;
 use crate::react_compiler_hir::JsxAttribute;
@@ -47,6 +51,7 @@ use crate::react_compiler_hir::reactive::ReactiveStatement;
 use crate::react_compiler_hir::reactive::ReactiveTerminal;
 use crate::react_compiler_hir::reactive::ReactiveTerminalTargetKind;
 use crate::react_compiler_hir::reactive::ReactiveValue;
+use crate::react_compiler_hir::visitors::each_instruction_value_lvalue;
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, GetSpanMut, Span};
 
@@ -82,14 +87,21 @@ pub fn codegen_function<'a>(
     // Outlined functions reuse the same `fbtOperands` set as the main function
     // (see TS `codegenFunction`), so keep a copy before it is moved into the context.
     let fbt_operands_for_outlined = fbt_operands.clone();
+    let closure_factory_candidates = if env.config.enable_closure_factory_outlining {
+        ox_closure_factory_candidates(func, env, &fbt_operands)
+    } else {
+        ClosureFactoryCandidates::default()
+    };
     let mut cx = OxcContext::new(
         oxc_ast::builder::AstBuilder::from_counter(ast.allocator(), ast.counter()),
         env,
         unique_identifiers,
         fbt_operands,
     );
+    cx.closure_factory_candidates = closure_factory_candidates;
 
     let mut compiled = ox_codegen_reactive_function(&mut cx, func)?;
+    let closure_factories = std::mem::take(&mut cx.closure_factories);
 
     // enableEmitHookGuards: wrap the compiled body in push/pop dispatcher guards.
     // Runs before the memo-cache preface is unshifted so `const $ = _c(n)` stays
@@ -162,7 +174,9 @@ pub fn codegen_function<'a>(
     // compiled with fresh contexts (mirrors TS `codegenFunction`).
     drop(cx);
 
-    let outlined = ox_codegen_outlined(ast, env, fbt_operands_for_outlined)?;
+    let mut outlined = ox_codegen_outlined(ast, env, fbt_operands_for_outlined)?;
+    outlined
+        .extend(closure_factories.into_iter().map(|func| OutlinedFunction { func, fn_type: None }));
 
     Ok(OxcCodegenFunction {
         span: func.span,
@@ -276,6 +290,9 @@ struct OxcContext<'a, 'env> {
     unique_identifiers: IdentHashSet<'a>,
     fbt_operands: FxHashSet<IdentifierId>,
     synthesized_names: IdentHashMap<'a, Ident<'a>>,
+    /// Closures of this function to create through a module-level factory.
+    closure_factory_candidates: ClosureFactoryCandidates<'a>,
+    closure_factories: Vec<CodegenFunction<'a>>,
 }
 
 impl<'a, 'env> OxcContext<'a, 'env> {
@@ -299,6 +316,8 @@ impl<'a, 'env> OxcContext<'a, 'env> {
             unique_identifiers,
             fbt_operands,
             synthesized_names: IdentHashMap::default(),
+            closure_factory_candidates: ClosureFactoryCandidates::default(),
+            closure_factories: Vec::new(),
         }
     }
 
@@ -1645,7 +1664,10 @@ fn ox_codegen_instruction_nullable<'a>(
             _ => {}
         }
     }
-    let mut expr_value = ox_codegen_instruction_value(cx, &instr.value)?;
+    let mut expr_value = match cx.closure_factory_candidates.get(&instr.id) {
+        Some(&binding) => ox_codegen_closure_factory_call(cx, &instr.value, binding)?,
+        None => ox_codegen_instruction_value(cx, &instr.value)?,
+    };
     ox_apply_span_to_value(&mut expr_value, instr.span);
     let stmt = ox_codegen_instruction(cx, instr, expr_value)?;
     if matches!(stmt, oxc::Statement::EmptyStatement(_)) { Ok(None) } else { Ok(Some(stmt)) }
@@ -3222,6 +3244,416 @@ fn ox_codegen_inner_function<'a>(
     cx.next_temp_index = inner_cx.next_temp_index;
     cx.next_jsx_temp_index = inner_cx.next_jsx_temp_index;
     result
+}
+
+// =============================================================================
+// Closure factory outlining (oxc)
+//
+// Unlike the TS implementation, `enable_closure_factory_outlining` creates each
+// memoized closure that another closure captures through a module-level factory.
+// Inline closures created by one render share that render's context, so a later
+// render that captures a cached closure keeps the earlier render's context alive,
+// along with every render that context reaches in turn.
+// =============================================================================
+
+/// Memoized closures to create through a factory, keyed by instruction, with the
+/// source binding that names each closure.
+type ClosureFactoryCandidates<'a> = FxHashMap<EvaluationOrder, Option<Ident<'a>>>;
+
+struct MemoizedClosure {
+    id: EvaluationOrder,
+    lvalue: IdentifierId,
+    func: FunctionId,
+}
+
+#[derive(Default)]
+struct ClosureFactoryAnalysis<'a> {
+    /// Declarations captured by a closure or object method.
+    captured: FxHashSet<DeclarationId>,
+    /// The declarations whose value each store or load destination receives.
+    sources: FxHashMap<DeclarationId, Vec<DeclarationId>>,
+    /// The first source binding that each declaration's value is stored to.
+    binding_names: FxHashMap<DeclarationId, Ident<'a>>,
+    /// The last instruction of the function body that writes each declaration.
+    last_write: FxHashMap<DeclarationId, EvaluationOrder>,
+    /// Declarations written by a nested function.
+    written_in_closure: FxHashSet<DeclarationId>,
+    /// Closures whose body names a TypeScript type, which the enclosing function may
+    /// declare.
+    pinned: FxHashSet<FunctionId>,
+    /// Closures created at block level inside a reactive scope and outside loops.
+    memoized_closures: Vec<MemoizedClosure>,
+}
+
+/// Find the memoized closures that another closure or object method captures and
+/// that behave the same when a module-level factory creates them.
+///
+/// A factory reads each captured binding once, when it creates the closure. So a
+/// closure qualifies only if no capture is written after that point or by any
+/// closure, which also rules out closures that call themselves or capture a
+/// binding declared later. Closures created in a loop are skipped, because a later
+/// iteration can write a capture. Lowering rejects `this`, `arguments`, `super`,
+/// `new.target`, direct `eval`, and private names, so a closure that reaches
+/// codegen does not depend on the function that creates it.
+fn ox_closure_factory_candidates<'a>(
+    func: &ReactiveFunction<'a>,
+    env: &Environment<'a>,
+    fbt_operands: &FxHashSet<IdentifierId>,
+) -> ClosureFactoryCandidates<'a> {
+    let mut analysis = ClosureFactoryAnalysis::default();
+    analysis.visit_block(&func.body, env, false, false);
+    analysis.into_candidates(env, fbt_operands)
+}
+
+impl<'a> ClosureFactoryAnalysis<'a> {
+    fn visit_block(
+        &mut self,
+        block: &ReactiveBlock<'a>,
+        env: &Environment<'a>,
+        in_scope: bool,
+        in_loop: bool,
+    ) {
+        for stmt in block {
+            match stmt {
+                ReactiveStatement::Instruction(instr) => {
+                    if in_scope
+                        && !in_loop
+                        && let Some(lvalue) = instr.lvalue
+                        && let ReactiveValue::Instruction(InstructionValue::FunctionExpression {
+                            lowered_func,
+                            ..
+                        }) = &instr.value
+                    {
+                        self.memoized_closures.push(MemoizedClosure {
+                            id: instr.id,
+                            lvalue: lvalue.identifier,
+                            func: lowered_func.func,
+                        });
+                    }
+                    self.visit_value(instr.id, instr.lvalue.as_ref(), &instr.value, env);
+                }
+                ReactiveStatement::Scope(scope) => {
+                    self.visit_block(&scope.instructions, env, true, in_loop);
+                }
+                ReactiveStatement::PrunedScope(scope) => {
+                    self.visit_block(&scope.instructions, env, in_scope, in_loop);
+                }
+                ReactiveStatement::Terminal(stmt) => {
+                    self.visit_terminal(&stmt.terminal, env, in_scope, in_loop);
+                }
+            }
+        }
+    }
+
+    fn visit_terminal(
+        &mut self,
+        terminal: &ReactiveTerminal<'a>,
+        env: &Environment<'a>,
+        in_scope: bool,
+        in_loop: bool,
+    ) {
+        match terminal {
+            ReactiveTerminal::Break { .. }
+            | ReactiveTerminal::Continue { .. }
+            | ReactiveTerminal::Return { .. }
+            | ReactiveTerminal::Throw { .. } => {}
+            ReactiveTerminal::Switch { cases, .. } => {
+                for block in cases.iter().filter_map(|case| case.block.as_ref()) {
+                    self.visit_block(block, env, in_scope, in_loop);
+                }
+            }
+            ReactiveTerminal::DoWhile { loop_block, test, id, .. }
+            | ReactiveTerminal::While { test, loop_block, id, .. } => {
+                self.visit_value(*id, None, test, env);
+                self.visit_block(loop_block, env, in_scope, true);
+            }
+            ReactiveTerminal::For { init, test, update, loop_block, id, .. } => {
+                self.visit_value(*id, None, init, env);
+                self.visit_value(*id, None, test, env);
+                if let Some(update) = update {
+                    self.visit_value(*id, None, update, env);
+                }
+                self.visit_block(loop_block, env, in_scope, true);
+            }
+            ReactiveTerminal::ForOf { init, test, loop_block, id, .. } => {
+                self.visit_value(*id, None, init, env);
+                self.visit_value(*id, None, test, env);
+                self.visit_block(loop_block, env, in_scope, true);
+            }
+            ReactiveTerminal::ForIn { init, loop_block, id, .. } => {
+                self.visit_value(*id, None, init, env);
+                self.visit_block(loop_block, env, in_scope, true);
+            }
+            ReactiveTerminal::If { consequent, alternate, .. } => {
+                self.visit_block(consequent, env, in_scope, in_loop);
+                if let Some(alternate) = alternate {
+                    self.visit_block(alternate, env, in_scope, in_loop);
+                }
+            }
+            ReactiveTerminal::Label { block, .. } => {
+                self.visit_block(block, env, in_scope, in_loop);
+            }
+            ReactiveTerminal::Try { block, handler_binding, handler, id, .. } => {
+                self.visit_block(block, env, in_scope, in_loop);
+                if let Some(binding) = handler_binding {
+                    self.record_write(env.identifiers[binding.identifier].declaration_id, *id);
+                }
+                self.visit_block(handler, env, in_scope, in_loop);
+            }
+        }
+    }
+
+    fn visit_value(
+        &mut self,
+        id: EvaluationOrder,
+        lvalue: Option<&Place>,
+        value: &ReactiveValue<'a>,
+        env: &Environment<'a>,
+    ) {
+        match value {
+            ReactiveValue::Instruction(value) => {
+                self.visit_instruction_value(id, lvalue, value, env)
+            }
+            ReactiveValue::LogicalExpression { left, right, .. } => {
+                self.visit_value(id, None, left, env);
+                self.visit_value(id, None, right, env);
+            }
+            ReactiveValue::ConditionalExpression { test, consequent, alternate } => {
+                self.visit_value(id, None, test, env);
+                self.visit_value(id, None, consequent, env);
+                self.visit_value(id, None, alternate, env);
+            }
+            ReactiveValue::SequenceExpression { instructions, id: sequence_id, value } => {
+                for instr in instructions {
+                    self.visit_value(instr.id, instr.lvalue.as_ref(), &instr.value, env);
+                }
+                self.visit_value(*sequence_id, None, value, env);
+            }
+            ReactiveValue::OptionalExpression { value, .. } => {
+                self.visit_value(id, None, value, env);
+            }
+        }
+    }
+
+    fn visit_instruction_value(
+        &mut self,
+        id: EvaluationOrder,
+        lvalue: Option<&Place>,
+        value: &InstructionValue<'a>,
+        env: &Environment<'a>,
+    ) {
+        let declaration = |place: &Place| env.identifiers[place.identifier].declaration_id;
+        for place in each_instruction_value_lvalue(value) {
+            self.record_write(declaration(&place), id);
+        }
+        match value {
+            InstructionValue::StoreLocal { lvalue: target, value: source, .. }
+            | InstructionValue::StoreContext { lvalue: target, value: source, .. } => {
+                let source = declaration(source);
+                self.sources.entry(declaration(&target.place)).or_default().push(source);
+                if let Some(lvalue) = lvalue {
+                    self.sources.entry(declaration(lvalue)).or_default().push(source);
+                }
+                let target = &env.identifiers[target.place.identifier];
+                if let Some(IdentifierName::Named(name)) = target.name
+                    && !env.is_promoted_declaration(target.declaration_id)
+                {
+                    self.binding_names.entry(source).or_insert(name);
+                }
+            }
+            InstructionValue::LoadLocal { place: source, .. }
+            | InstructionValue::LoadContext { place: source, .. }
+            | InstructionValue::TypeCastExpression { value: source, .. } => {
+                if let Some(lvalue) = lvalue {
+                    self.sources.entry(declaration(lvalue)).or_default().push(declaration(source));
+                }
+            }
+            InstructionValue::FunctionExpression { lowered_func, .. }
+            | InstructionValue::ObjectMethod { lowered_func, .. } => {
+                let func = &env.functions[lowered_func.func];
+                self.captured.extend(func.context.iter().map(declaration));
+                self.visit_nested_function(lowered_func.func, env);
+            }
+            _ => {}
+        }
+    }
+
+    /// Record the writes of a nested function and of the functions nested in it, and
+    /// pin the function if any of them casts to a TypeScript type.
+    fn visit_nested_function(&mut self, root: FunctionId, env: &Environment<'a>) {
+        let mut worklist = vec![root];
+        while let Some(func_id) = worklist.pop() {
+            let func = &env.functions[func_id];
+            let instr_ids = func.body.blocks.values().flat_map(|block| &block.instructions);
+            for instr in instr_ids.map(|instr_id| &func.instructions[instr_id.index()]) {
+                for place in each_instruction_value_lvalue(&instr.value) {
+                    self.written_in_closure
+                        .insert(env.identifiers[place.identifier].declaration_id);
+                }
+                match &instr.value {
+                    InstructionValue::FunctionExpression { lowered_func, .. }
+                    | InstructionValue::ObjectMethod { lowered_func, .. } => {
+                        worklist.push(lowered_func.func);
+                    }
+                    InstructionValue::TypeCastExpression { .. } => {
+                        self.pinned.insert(root);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn record_write(&mut self, declaration: DeclarationId, id: EvaluationOrder) {
+        let last = self.last_write.entry(declaration).or_insert(id);
+        *last = (*last).max(id);
+    }
+
+    fn into_candidates(
+        mut self,
+        env: &Environment<'a>,
+        fbt_operands: &FxHashSet<IdentifierId>,
+    ) -> ClosureFactoryCandidates<'a> {
+        // A temporary counts as captured when its value is stored to a captured binding.
+        let mut worklist = self.captured.iter().copied().collect::<Vec<_>>();
+        while let Some(declaration) = worklist.pop() {
+            for &source in self.sources.get(&declaration).into_iter().flatten() {
+                if self.captured.insert(source) {
+                    worklist.push(source);
+                }
+            }
+        }
+
+        let mut candidates = ClosureFactoryCandidates::default();
+        for closure in &self.memoized_closures {
+            let lvalue = &env.identifiers[closure.lvalue];
+            let func = &env.functions[closure.func];
+            let relocatable = self.captured.contains(&lvalue.declaration_id)
+                && !fbt_operands.contains(&closure.lvalue)
+                && (!func.has_outer_lexical_reference || env.allow_outer_lexical_outlining)
+                && !self.pinned.contains(&closure.func)
+                && func.context.iter().all(|place| {
+                    let declaration = env.identifiers[place.identifier].declaration_id;
+                    !self.written_in_closure.contains(&declaration)
+                        && self.last_write.get(&declaration).is_none_or(|&write| write < closure.id)
+                });
+            if relocatable {
+                candidates
+                    .insert(closure.id, self.binding_names.get(&lvalue.declaration_id).copied());
+            }
+        }
+        candidates
+    }
+}
+
+/// Emit a memoized closure as a call to a new module-level factory that takes the
+/// closure's captured bindings as parameters and returns the closure. When the
+/// closure is anonymous, the factory binds it to its source name first, so it keeps
+/// the `name` that the uncompiled declaration gives it.
+fn ox_codegen_closure_factory_call<'a>(
+    cx: &mut OxcContext<'a, '_>,
+    value: &ReactiveValue<'a>,
+    binding: Option<Ident<'a>>,
+) -> Result<OxValue<'a>, OxcDiagnostic> {
+    let ReactiveValue::Instruction(InstructionValue::FunctionExpression { lowered_func, .. }) =
+        value
+    else {
+        return ox_codegen_instruction_value(cx, value);
+    };
+    let func_id = lowered_func.func;
+    let closure = ox_codegen_instruction_value_to_expression(cx, value)?;
+
+    let func = &cx.env.functions[func_id];
+    let hint = func.id.or(func.name_hint);
+    let captures = func.context.iter().map(|place| place.identifier).collect::<Vec<_>>();
+    let mut declarations = FxHashSet::default();
+    let mut param_names = Vec::with_capacity(captures.len());
+    let mut args = oxc_allocator::ArenaVec::with_capacity_in(captures.len(), &cx.ast);
+    for identifier in captures {
+        let ident = &cx.env.identifiers[identifier];
+        if !declarations.insert(ident.declaration_id) {
+            continue;
+        }
+        // The closure body refers to captures by their own names; the call site
+        // refers to them as the enclosing function names them.
+        let Some(IdentifierName::Named(name) | IdentifierName::Promoted(name)) = ident.name else {
+            return Err(
+                diagnostics::invariant_expected_temporaries_promoted_named_identifiers_earlier_pass(
+                    None,
+                ),
+            );
+        };
+        param_names.push(name);
+        let arg_name = ox_identifier_name(cx, identifier)?;
+        args.push(oxc::Argument::from(oxc_ast::ast::Expression::new_identifier(
+            SPAN, arg_name, &cx.ast,
+        )));
+    }
+
+    let factory_name = cx.env.generate_globally_unique_identifier_name(hint.as_deref());
+
+    let mut statements = oxc_allocator::ArenaVec::new_in(&cx.ast);
+    let is_anonymous = match &closure {
+        oxc::Expression::ArrowFunctionExpression(_) => true,
+        oxc::Expression::FunctionExpression(function) => function.id.is_none(),
+        _ => false,
+    };
+    let returned = match binding {
+        Some(name) if is_anonymous && !param_names.contains(&name) => {
+            let id = oxc_ast::ast::BindingPattern::new_binding_identifier(SPAN, name, &cx.ast);
+            statements.push(ox_make_var_decl(
+                cx,
+                oxc::VariableDeclarationKind::Const,
+                id,
+                Some(closure),
+                None,
+            ));
+            oxc_ast::ast::Expression::new_identifier(SPAN, name, &cx.ast)
+        }
+        _ => closure,
+    };
+    statements.push(oxc_ast::ast::Statement::new_return_statement(SPAN, Some(returned), &cx.ast));
+
+    let params = oxc_allocator::ArenaVec::from_iter_in(
+        param_names.iter().map(|&name| {
+            oxc_ast::ast::FormalParameter::new_plain(
+                SPAN,
+                oxc_ast::ast::BindingPattern::new_binding_identifier(SPAN, name, &cx.ast),
+                &cx.ast,
+            )
+        }),
+        &cx.ast,
+    );
+    cx.closure_factories.push(CodegenFunction {
+        span: None,
+        id: Some(oxc_ast::ast::BindingIdentifier::new(SPAN, factory_name, &cx.ast)),
+        params: oxc_ast::ast::FormalParameters::boxed(
+            SPAN,
+            oxc::FormalParameterKind::FormalParameter,
+            params,
+            None,
+            &cx.ast,
+        ),
+        body: oxc_ast::ast::FunctionBody::boxed(
+            SPAN,
+            oxc_allocator::ArenaVec::new_in(&cx.ast),
+            statements,
+            &cx.ast,
+        ),
+        generator: false,
+        is_async: false,
+        memo_slots_used: 0,
+        outlined: Vec::new(),
+    });
+
+    Ok(OxValue::Expression(oxc_ast::ast::Expression::new_call_expression(
+        SPAN,
+        oxc_ast::ast::Expression::new_identifier(SPAN, factory_name, &cx.ast),
+        None,
+        args,
+        false,
+        &cx.ast,
+    )))
 }
 
 fn ox_codegen_object_expression<'a>(

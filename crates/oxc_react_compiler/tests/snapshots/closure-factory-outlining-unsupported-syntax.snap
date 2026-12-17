@@ -1,0 +1,72 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/closure-factory-outlining-unsupported-syntax.js
+---
+Diagnostics:
+
+OxcDiagnostic { inner: OxcDiagnosticInner { message: "(BuildHIR::lowerExpression) Handle ThisExpression expressions", labels: [LabeledSpan { label: None, span: Span { start: 343, end: 347 }, primary: true }], help: Some("Rewrite the highlighted code using syntax supported by React Compiler"), note: Some("React Compiler skipped optimizing this component or hook"), severity: Advice, code: OxcCode { scope: Some("react-compiler"), number: Some("Todo") }, url: Some("https://react.dev/reference/eslint-plugin-react-hooks/lints/unsupported-syntax") } }
+OxcDiagnostic { inner: OxcDiagnosticInner { message: "Implicit 'arguments' is not supported", labels: [LabeledSpan { label: Some("Implicit 'arguments' is not supported"), span: Span { start: 530, end: 539 }, primary: true }], help: Some("React Compiler does not support compiling functions that reference the implicit arguments object"), note: Some("React Compiler skipped optimizing this component or hook"), severity: Warning, code: OxcCode { scope: Some("react-compiler"), number: Some("UnsupportedSyntax") }, url: Some("https://react.dev/reference/eslint-plugin-react-hooks/lints/unsupported-syntax") } }
+OxcDiagnostic { inner: OxcDiagnosticInner { message: "(BuildHIR::lowerExpression) Handle MetaProperty expressions other than import.meta", labels: [LabeledSpan { label: None, span: Span { start: 715, end: 725 }, primary: true }], help: Some("Rewrite the highlighted code using syntax supported by React Compiler"), note: Some("React Compiler skipped optimizing this component or hook"), severity: Advice, code: OxcCode { scope: Some("react-compiler"), number: Some("Todo") }, url: Some("https://react.dev/reference/eslint-plugin-react-hooks/lints/unsupported-syntax") } }
+OxcDiagnostic { inner: OxcDiagnosticInner { message: "The 'eval' function is not supported", labels: [LabeledSpan { label: Some("`eval` cannot be analyzed by React Compiler"), span: Span { start: 902, end: 906 }, primary: true }], help: Some("Eval is an anti-pattern in JavaScript, and the code executed cannot be evaluated by React Compiler"), note: Some("React Compiler skipped optimizing this component or hook"), severity: Warning, code: OxcCode { scope: Some("react-compiler"), number: Some("UnsupportedSyntax") }, url: Some("https://react.dev/reference/eslint-plugin-react-hooks/lints/unsupported-syntax") } }
+
+import { c as _c } from "react/compiler-runtime";
+// @enableClosureFactoryOutlining @panicThreshold:"none"
+// A closure that uses `this`, `arguments`, `new.target`, or direct `eval` depends on
+// the function that creates it. React Compiler skips these components, so their
+// closures stay inline.
+import { Stringify } from "shared-runtime";
+function UsesThis({ a, b }) {
+	const readA = () => [this === undefined, a];
+	const readB = () => b;
+	return <Stringify read={() => [readA(), readB()]} shouldInvokeFns={true} />;
+}
+function UsesArguments({ a, b }) {
+	const readA = () => [arguments.length, a];
+	const readB = () => b;
+	return <Stringify read={() => [readA(), readB()]} shouldInvokeFns={true} />;
+}
+function UsesNewTarget({ a, b }) {
+	const readA = () => [new.target === undefined, a];
+	const readB = () => b;
+	return <Stringify read={() => [readA(), readB()]} shouldInvokeFns={true} />;
+}
+function UsesEval({ a, b }) {
+	const readA = () => eval("a");
+	const readB = () => b;
+	return <Stringify read={() => [readA(), readB()]} shouldInvokeFns={true} />;
+}
+function Component(t0) {
+	const $ = _c(3);
+	const { a, b } = t0;
+	let t1;
+	if ($[0] !== a || $[1] !== b) {
+		t1 = <><UsesThis a={a} b={b} /><UsesArguments a={a} b={b} /><UsesNewTarget a={a} b={b} /><UsesEval a={a} b={b} /></>;
+		$[0] = a;
+		$[1] = b;
+		$[2] = t1;
+	} else {
+		t1 = $[2];
+	}
+	return t1;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		a: 0,
+		b: 0
+	}],
+	sequentialRenders: [
+		{
+			a: 0,
+			b: 0
+		},
+		{
+			a: 1,
+			b: 0
+		},
+		{
+			a: 1,
+			b: 1
+		}
+	]
+};

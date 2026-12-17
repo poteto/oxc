@@ -1,0 +1,7 @@
+{
+  "reactCompiler": {
+    "environment": {
+      "enableClosureFactoryOutlining": true
+    }
+  }
+}
