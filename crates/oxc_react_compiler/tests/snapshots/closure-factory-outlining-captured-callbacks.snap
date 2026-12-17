@@ -1,0 +1,80 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/closure-factory-outlining-captured-callbacks.js
+---
+import { c as _c } from "react/compiler-runtime";
+// @enableClosureFactoryOutlining
+// `readA` and `readB` are memoized separately, and the click handler captures both.
+// Inline, every cached closure keeps the closure context of the render that created
+// it, so alternating `a` and `b` updates retain the props of every earlier render.
+// Each captured closure is instead created by a module-level factory that receives
+// only that closure's captured bindings.
+export function Comp(t0) {
+	const $ = _c(7);
+	const { a, b } = t0;
+	let t1;
+	if ($[0] !== a) {
+		t1 = _temp(a);
+		$[0] = a;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const readA = t1;
+	let t2;
+	if ($[2] !== b) {
+		t2 = _temp2(b);
+		$[2] = b;
+		$[3] = t2;
+	} else {
+		t2 = $[3];
+	}
+	const readB = t2;
+	let t3;
+	if ($[4] !== readA || $[5] !== readB) {
+		t3 = <button onClick={() => [readA(), readB()]} />;
+		$[4] = readA;
+		$[5] = readB;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	return t3;
+}
+function _temp2(b) {
+	const readB = () => b;
+	return readB;
+}
+function _temp(a) {
+	const readA = () => a;
+	return readA;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Comp,
+	params: [{
+		a: 0,
+		b: 0
+	}],
+	sequentialRenders: [
+		{
+			a: 0,
+			b: 0
+		},
+		{
+			a: 0,
+			b: 0
+		},
+		{
+			a: 1,
+			b: 0
+		},
+		{
+			a: 1,
+			b: 1
+		},
+		{
+			a: 0,
+			b: 0
+		}
+	]
+};
