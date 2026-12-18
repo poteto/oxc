@@ -257,6 +257,14 @@ fn evaluate_phi<'a>(phi: &Phi, constants: &Constants<'a>) -> Option<Constant<'a>
                     if !js_strict_equal(a, b) {
                         return None;
                     }
+                    // Strict equality alone would merge 0 and -0, which are not
+                    // interchangeable. Keep rejecting NaN as before.
+                    // Ported from upstream facebook/react#37995 (`fd51cb10dd`).
+                    if let (PrimitiveValue::Number(a), PrimitiveValue::Number(b)) = (a, b)
+                        && a.value().is_sign_negative() != b.value().is_sign_negative()
+                    {
+                        return None;
+                    }
                 }
                 (
                     Constant::LoadGlobal { binding: a, .. },

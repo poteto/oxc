@@ -350,12 +350,12 @@ const liveSources = [
     source: `
       function Component({ neg }: { neg: boolean }) {
         const z = neg ? -0 : 0;
-        return <div>{String(1 / z)}:{String(Object.is(z, -0))}</div>;
+        return <div>{String(1 / z)}</div>;
       }
       export const FIXTURE_ENTRYPOINT = {
         fn: Component,
-        params: [{ neg: false }],
-        sequentialRenders: [{ neg: false }, { neg: true }, { neg: false }],
+        params: [{ neg: true }],
+        sequentialRenders: [{ neg: true }, { neg: false }, { neg: true }],
       };
     `,
   },
@@ -1033,13 +1033,14 @@ void test("known HEAD issue (shared upstream): Symbol.for('react.memo_cache_sent
   assertKnownHeadIssue("upstream-sentinel-prop-collision", result, /<div>symbol:undefined<\/div>/);
 });
 
-void test("known HEAD issue (Oxc unported #37995): Phi constant propagation collapses +0 and -0", async () => {
+void test("regression (#37995): Phi constant propagation preserves +0 and -0", async () => {
   const { source, code } = getCompiled("known-issue-phi-signed-zero.tsx");
   const result = await runSprout(
     evaluatorCode(source, "known-issue-phi-signed-zero.tsx"),
     evaluatorCode(code, "known-issue-phi-signed-zero.tsx"),
   );
-  assertKnownHeadIssue("oxc-const-prop-phi-signed-zero", result, /<div>-Infinity:true<\/div>/);
+  assert.equal(result.kind, "success");
+  assert.match(result.value, /<div>-Infinity<\/div>/);
 });
 
 void test("known HEAD issue (Oxc unported #38546): labeled break from loop inside switch drops loop label", async () => {

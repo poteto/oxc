@@ -4037,7 +4037,9 @@ fn ox_codegen_primitive_value<'a>(
                         ast,
                     )
                 }
-            } else if f < 0.0 {
+            } else if f.is_sign_negative() {
+                // Emit negative zero explicitly so codegen preserves its sign
+                // (upstream facebook/react#37995, `fd51cb10dd`).
                 oxc_ast::ast::Expression::new_unary_expression(
                     span,
                     oxc::UnaryOperator::UnaryNegation,

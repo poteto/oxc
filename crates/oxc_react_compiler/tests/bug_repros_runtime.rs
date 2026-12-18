@@ -268,7 +268,6 @@ export function Component(props: { items: string[] }) {
 /// Upstream #37995: Constant propagation must preserve `+0` vs `-0`
 /// across `Phi` nodes and emit `-0` explicitly in codegen.
 #[test]
-#[should_panic(expected = "signed zero phi must not collapse +0 and -0")]
 fn signed_zero_phi_not_collapsed() {
     let ternary_src = r"
 export function Component({ neg }: { neg: boolean }) {
