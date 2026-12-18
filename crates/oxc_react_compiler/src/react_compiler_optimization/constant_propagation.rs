@@ -99,8 +99,12 @@ fn constant_propagation_impl<'a>(
     constants: &mut Constants<'a>,
 ) -> Result<(), OxcDiagnostic> {
     loop {
-        let have_terminals_changed = apply_constant_propagation(func, env, constants)?;
+        let (have_terminals_changed, retry_for_phis) =
+            apply_constant_propagation(func, env, constants)?;
         if !have_terminals_changed {
+            if retry_for_phis {
+                continue;
+            }
             break;
         }
         /*
@@ -143,24 +147,31 @@ fn apply_constant_propagation<'a>(
     func: &mut HirFunction<'a>,
     env: &mut Environment<'a>,
     constants: &mut Constants<'a>,
-) -> Result<bool, OxcDiagnostic> {
+) -> Result<(bool, bool), OxcDiagnostic> {
     let mut has_changes = false;
+    let mut has_unresolved_phi = false;
+    let mut outer_constants_added = false;
 
     let block_ids: Vec<_> = func.body.blocks.keys().copied().collect();
     for block_id in block_ids {
         let block = &func.body.blocks[&block_id];
 
         // Initialize phi values if all operands have the same known constant value
-        let phi_updates: Vec<(IdentifierId, Constant)> = block
-            .phis
-            .iter()
-            .filter_map(|phi| {
-                let value = evaluate_phi(phi, constants)?;
-                Some((phi.place.identifier, value))
-            })
-            .collect();
+        let mut phi_updates: Vec<(IdentifierId, Constant)> = Vec::new();
+        for phi in &block.phis {
+            if constants.contains_key(&phi.place.identifier) {
+                continue;
+            }
+            if let Some(value) = evaluate_phi(phi, constants) {
+                phi_updates.push((phi.place.identifier, value));
+            } else {
+                has_unresolved_phi = true;
+            }
+        }
         for (id, value) in phi_updates {
-            constants.insert(id, value);
+            if constants.insert(id, value).is_none() {
+                outer_constants_added = true;
+            }
         }
 
         let block = &func.body.blocks[&block_id];
@@ -185,10 +196,14 @@ fn apply_constant_propagation<'a>(
                 process_inner_function(inner_func, env, constants)?;
             }
 
+            let prev_len = constants.len();
             let result = evaluate_instruction(constants, func, env, *instr_id);
             if let Some(value) = result {
                 let lvalue_id = func.instructions[instr_id.index()].lvalue.identifier;
                 constants.insert(lvalue_id, value);
+            }
+            if constants.len() > prev_len {
+                outer_constants_added = true;
             }
         }
 
@@ -233,7 +248,9 @@ fn apply_constant_propagation<'a>(
         }
     }
 
-    Ok(has_changes)
+    // Unlike the TS implementation, repeat propagation when unresolved loop-header
+    // phis exist and this pass discovered new constants (e.g. along loop back-edges).
+    Ok((has_changes, has_unresolved_phi && outer_constants_added))
 }
 
 // =============================================================================

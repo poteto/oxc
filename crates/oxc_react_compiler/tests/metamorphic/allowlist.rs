@@ -28,10 +28,8 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
         "new-mutability/error.todo-repro-named-function-with-shadowed-local-same-name.js",
     ),
     // =========================================================================
-    // MR2a: EMI dead-branch insertion (1 entry)
+    // MR2a: EMI dead-branch insertion (0 entries)
     // =========================================================================
-    // Incomplete loop-phi fixpoint in `constant_propagation.rs` (dead `if (false)` unlocks a 2nd pass)
-    (RelationId::Mr2aDeadBranch, "allow-mutate-global-in-effect-fixpoint.js"),
     // =========================================================================
     // MR3b-expr: Redundant parens on value/member expressions (2 entries)
     // =========================================================================

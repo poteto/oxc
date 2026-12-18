@@ -190,7 +190,6 @@ function Component(props: any) {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "expected loop-header phi to fold `someGlobal`")]
 fn const_prop_loop_phi_fixpoint() {
     let source = r#"
 import { useEffect, useState } from "react";
