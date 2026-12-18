@@ -98,7 +98,6 @@ fn collect_unresolved_value_refs(semantic: &Semantic<'_>) -> FxHashSet<String> {
 /// Stateful `/g` and `/y` `RegExpLiteral`s must not be typed as immutable
 /// primitives and cached once behind `react.memo_cache_sentinel` across renders.
 #[test]
-#[should_panic(expected = "stateful /g or /y RegExpLiteral must not be cached across renders")]
 fn stateful_regexp_not_cached_across_renders() {
     let global_exec = r#"
 export function Component({ str }: { str: string }) {

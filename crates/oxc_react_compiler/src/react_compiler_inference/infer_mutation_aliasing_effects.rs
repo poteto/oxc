@@ -2539,6 +2539,21 @@ fn compute_signature_for_instruction<'a>(
                 reason: ValueReason::Other,
             });
         }
+        InstructionValue::RegExpLiteral { flags, .. } => {
+            // Unlike the TS implementation, RegExp literals with stateful flags
+            // (`g` or `y`) mutate `.lastIndex` on `.test()` / `.exec()` and must
+            // not be typed as immutable primitives or cached once across renders.
+            let value_kind = if flags.as_str().contains(['g', 'y']) {
+                ValueKind::Mutable
+            } else {
+                ValueKind::Primitive
+            };
+            effects.push(AliasingEffect::Create {
+                into: *lvalue,
+                value: value_kind,
+                reason: ValueReason::Other,
+            });
+        }
         // All primitive-creating instructions
         InstructionValue::BinaryExpression { .. }
         | InstructionValue::Debugger { .. }
@@ -2546,7 +2561,6 @@ fn compute_signature_for_instruction<'a>(
         | InstructionValue::JSXText { .. }
         | InstructionValue::MetaProperty { .. }
         | InstructionValue::Primitive { .. }
-        | InstructionValue::RegExpLiteral { .. }
         | InstructionValue::TemplateLiteral { .. }
         | InstructionValue::UnaryExpression { .. } => {
             effects.push(AliasingEffect::Create {

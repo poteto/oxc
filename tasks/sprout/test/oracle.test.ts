@@ -949,22 +949,22 @@ void test("passing control: new RegExp(..., 'g') stays mutable and passes multi-
   assert.equal(result.kind, "success", result.value);
 });
 
-void test("known HEAD issue (shared upstream): stateful RegExpLiteral /g .exec() leaks lastIndex across renders", async () => {
+void test("regression: stateful RegExpLiteral /g .exec() does not leak lastIndex across renders", async () => {
   const { source, code } = getCompiled("known-issue-regexp-global-exec.tsx");
   const result = await runSprout(
     evaluatorCode(source, "known-issue-regexp-global-exec.tsx"),
     evaluatorCode(code, "known-issue-regexp-global-exec.tsx"),
   );
-  assertKnownHeadIssue("upstream-regexp-literal-global", result, /<div>none:0<\/div>/);
+  assert.equal(result.kind, "success", JSON.stringify(result));
 });
 
-void test("known HEAD issue (shared upstream): stateful RegExpLiteral /y leaks lastIndex across renders", async () => {
+void test("regression: stateful RegExpLiteral /y does not leak lastIndex across renders", async () => {
   const { source, code } = getCompiled("known-issue-regexp-sticky.tsx");
   const result = await runSprout(
     evaluatorCode(source, "known-issue-regexp-sticky.tsx"),
     evaluatorCode(code, "known-issue-regexp-sticky.tsx"),
   );
-  assertKnownHeadIssue("upstream-regexp-literal-sticky", result, /<div>false:0<\/div>/);
+  assert.equal(result.kind, "success", JSON.stringify(result));
 });
 
 void test("known HEAD issue (shared upstream): stateful RegExpLiteral /g captured in callback leaks lastIndex", async () => {
