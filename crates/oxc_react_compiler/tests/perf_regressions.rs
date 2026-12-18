@@ -357,7 +357,6 @@ fn gen_deep_ternary(depth: usize) -> String {
 }
 
 #[test]
-#[should_panic(expected = "rename_variables nested-closure heap-alloc ratio")]
 fn perf_rename_variables_linear_in_nested_closures() {
     let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::tsx().with_module(true);
@@ -373,7 +372,6 @@ fn perf_rename_variables_linear_in_nested_closures() {
 }
 
 #[test]
-#[should_panic(expected = "enter_ssa sequential-blocks heap allocs")]
 fn perf_enter_ssa_bounded_allocs_on_sequential_blocks() {
     let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::tsx().with_module(true);
@@ -389,8 +387,7 @@ fn perf_enter_ssa_bounded_allocs_on_sequential_blocks() {
 }
 
 #[test]
-#[ignore = "full 1,500-block cfg-many-sequential-blocks.js fixture (~2.4s in debug on main); run with `-- --ignored`"]
-#[should_panic(expected = "cfg-many-sequential-blocks.js heap allocs")]
+#[ignore = "full 1,500-block cfg-many-sequential-blocks.js fixture; run with `-- --ignored`"]
 fn perf_enter_ssa_cfg_many_sequential_blocks_fixture() {
     let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let source = include_str!("../fixtures/cfg-many-sequential-blocks.js");
