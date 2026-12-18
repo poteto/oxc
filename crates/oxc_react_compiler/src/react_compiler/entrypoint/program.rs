@@ -22,8 +22,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::diagnostics::{self, should_panic, with_fallback_label};
 use crate::react_compiler_hir::ReactFunctionType;
-use crate::react_compiler_hir::environment::CompilerWorkspace;
-use crate::react_compiler_hir::environment_config::EnvironmentConfig;
+use crate::react_compiler_hir::environment::{CompiledEnvironmentTemplate, CompilerWorkspace};
 use crate::react_compiler_lowering::FunctionNode;
 use crate::scope::ScopeResolver;
 use oxc_allocator::{Allocator, ArenaBox, ArenaVec, CloneIn, GetAddress, GetAllocator};
@@ -1040,7 +1039,7 @@ fn try_compile_function<'a, const EMIT: bool>(
     source: &CompileSource<'_, 'a>,
     scope: &ScopeResolver<'_>,
     output_mode: CompilerOutputMode,
-    env_config: &EnvironmentConfig,
+    template: &CompiledEnvironmentTemplate<'_>,
     context: &mut ProgramContext<'a>,
     workspace: &mut CompilerWorkspace,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
@@ -1060,7 +1059,7 @@ fn try_compile_function<'a, const EMIT: bool>(
         scope,
         source.fn_type,
         output_mode,
-        env_config,
+        template,
         context,
         workspace,
     )
@@ -1123,9 +1122,10 @@ fn outlined_compile_source<'b, 'a>(
 fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
     ast: &AstBuilder<'a>,
     compiled_fns: &mut [CompiledFunction<'a, 'b, 'p, 's>],
+    original_scope: &ScopeResolver<'_>,
     source_type: SourceType,
     output_mode: CompilerOutputMode,
-    env_config: &EnvironmentConfig,
+    template: &CompiledEnvironmentTemplate<'_>,
     context: &mut ProgramContext<'a>,
     workspace: &mut CompilerWorkspace,
 ) -> Result<(), CompileResult<'a>> {
@@ -1142,6 +1142,12 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
                 queue.push(index);
             }
         }
+    }
+
+    if !queue.is_empty() {
+        // Recursive compilation builds a fresh Semantic for outlined declarations
+        // only, so materialize original file symbols into `context` first.
+        context.init_from_scope(original_scope);
     }
 
     'queue: while !queue.is_empty() {
@@ -1182,7 +1188,7 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
                 source,
                 &scope,
                 output_mode,
-                env_config,
+                template,
                 context,
                 workspace,
                 None,
@@ -1240,7 +1246,7 @@ fn process_fn<'a, const EMIT: bool>(
     source: &CompileSource<'_, 'a>,
     scope: &ScopeResolver<'_>,
     output_mode: CompilerOutputMode,
-    env_config: &EnvironmentConfig,
+    template: &CompiledEnvironmentTemplate<'_>,
     context: &mut ProgramContext<'a>,
     workspace: &mut CompilerWorkspace,
     mut outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
@@ -1301,15 +1307,8 @@ fn process_fn<'a, const EMIT: bool>(
     };
 
     // Attempt compilation
-    let compile_result = try_compile_function::<EMIT>(
-        ast,
-        source,
-        scope,
-        output_mode,
-        env_config,
-        context,
-        workspace,
-    );
+    let compile_result =
+        try_compile_function::<EMIT>(ast, source, scope, output_mode, template, context, workspace);
 
     match compile_result {
         Err(err) => {
@@ -3345,6 +3344,7 @@ pub fn compile_program<'a, const EMIT: bool>(
     semantic: &Semantic<'_>,
     program: &Program<'a>,
     options: PluginOptions,
+    template: Option<&CompiledEnvironmentTemplate<'_>>,
     workspace: Option<&mut CompilerWorkspace>,
     outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
 ) -> CompileResult<'a> {
@@ -3361,7 +3361,7 @@ pub fn compile_program<'a, const EMIT: bool>(
 
     if let Some(workspace) = workspace {
         compile_program_with_queue::<EMIT>(
-            allocator, semantic, program, options, queue, workspace, outcomes,
+            allocator, semantic, program, options, queue, template, workspace, outcomes,
         )
     } else {
         thread_local! {
@@ -3371,12 +3371,12 @@ pub fn compile_program<'a, const EMIT: bool>(
         WORKSPACE.with(|cell| {
             if let Ok(mut ws) = cell.try_borrow_mut() {
                 compile_program_with_queue::<EMIT>(
-                    allocator, semantic, program, options, queue, &mut ws, outcomes,
+                    allocator, semantic, program, options, queue, template, &mut ws, outcomes,
                 )
             } else {
                 let mut ws = CompilerWorkspace::new();
                 compile_program_with_queue::<EMIT>(
-                    allocator, semantic, program, options, queue, &mut ws, outcomes,
+                    allocator, semantic, program, options, queue, template, &mut ws, outcomes,
                 )
             }
         })
@@ -3388,21 +3388,40 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
     allocator: &'a Allocator,
     semantic: &Semantic<'_>,
     program: &Program<'a>,
-    options: PluginOptions,
+    mut options: PluginOptions,
     queue: Vec<CompileSource<'_, 'a>>,
+    external_template: Option<&CompiledEnvironmentTemplate<'_>>,
     workspace: &mut CompilerWorkspace,
     mut outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
 ) -> CompileResult<'a> {
     // Compute output mode once, up front
     let output_mode = CompilerOutputMode::from_opts(&options);
 
+    // Move `options.environment` out in O(1) so `CompiledEnvironmentTemplate` can
+    // borrow it without cloning `PluginOptions` or `EnvironmentConfig`.
+    let env_config = std::mem::take(&mut options.environment);
+    let template_alloc = Allocator::default();
+    let local_template;
+    let template = match external_template {
+        Some(t) => t,
+        None => {
+            local_template = CompiledEnvironmentTemplate::for_file(
+                &env_config,
+                &template_alloc,
+                queue.len() >= 4,
+            );
+            &local_template
+        }
+    };
+    let active_env_config = template.config();
+
     // Don't check for ESLint suppressions if both validations are enabled: the
     // compiler then validates what the suppressed React rules would have.
     // Ported from upstream `main`: `compiler/crates/react_compiler/src/entrypoint/program.rs`
     // (react@03e775554a, #36173), which ports `Entrypoint/Program.ts` from
     // react@fca172e3f3 (#35184, "Ignore ESLint suppressions when ValidateMemoDeps enabled").
-    let validate_exhaustive = options.environment.validate_exhaustive_memoization_dependencies;
-    let validate_hooks = options.environment.validate_hooks_usage;
+    let validate_exhaustive = active_env_config.validate_exhaustive_memoization_dependencies;
+    let validate_hooks = active_env_config.validate_hooks_usage;
     let comments = &program.comments;
     let source_text = program.source_text;
     let flow_suppressions = options.flow_suppressions;
@@ -3426,11 +3445,11 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
     )
     .is_some();
 
-    // Create program context
+    // Move `options` directly into `ProgramContext` (zero cloning).
     let mut context = ProgramContext::new(
         allocator,
         program.source_text,
-        options.clone(),
+        options,
         suppressions,
         has_module_scope_opt_out,
     );
@@ -3441,13 +3460,18 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
     let scope = ScopeResolver::new(semantic);
 
     if EMIT {
-        // Seed UID collision detection with every binding in the file. Lint
-        // does not generate identifiers, so skip the walk.
-        context.init_from_scope(&scope);
+        // Materialize file symbols up front only when custom instrumentation or
+        // hook-guard imports need `add_import_specifier` before compilation;
+        // normal compilation checks `ScopeResolver` lazily with zero copies.
+        if active_env_config.enable_emit_instrument_forget.is_some()
+            || active_env_config.enable_emit_hook_guards.is_some()
+        {
+            context.init_from_scope(&scope);
+        }
         // Pre-register instrumentation imports to get stable local names.
         // These are needed before compilation so codegen can use the correct names.
         let (instrument_fn_name, instrument_gating_name) = if let Some(ref instrument_config) =
-            options.environment.enable_emit_instrument_forget
+            active_env_config.enable_emit_instrument_forget
         {
             let fn_spec = context.add_import_specifier(
                 &instrument_config.fn_.source,
@@ -3464,7 +3488,7 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
         };
 
         let hook_guard_name =
-            options.environment.enable_emit_hook_guards.as_ref().map(|hook_guard_config| {
+            active_env_config.enable_emit_hook_guards.as_ref().map(|hook_guard_config| {
                 let spec = context.add_import_specifier(
                     &hook_guard_config.source,
                     &hook_guard_config.import_specifier_name,
@@ -3493,7 +3517,7 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
             source,
             &scope,
             output_mode,
-            &options.environment,
+            template,
             &mut context,
             workspace,
             outcomes.as_deref_mut(),
@@ -3517,9 +3541,10 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
     if let Err(fatal_result) = compile_outlined_functions::<EMIT>(
         &ast,
         &mut compiled_fns,
+        &scope,
         program.source_type,
         output_mode,
-        &options.environment,
+        template,
         &mut context,
         workspace,
     ) {
@@ -3544,35 +3569,47 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
     // `file.program`), resolving per-function gating. Dynamic gating from directives
     // (`use memo if(identifier)`) takes precedence over plugin-level gating; gating
     // only applies to 'original' (not 'outlined') functions. Mirrors the Babel path.
-    let function_gating_config = options.gating.clone();
+    let mut has_any_gating = false;
     let replacements: Vec<OxcReplacement<'a>> = compiled_fns
         .into_iter()
         .map(|cf| {
             let gating = if cf.kind == CompileSourceKind::Original {
                 let dynamic_gating =
-                    find_directives_dynamic_gating(&cf.source.body_directives, &options)
+                    find_directives_dynamic_gating(&cf.source.body_directives, &context.opts)
                         .ok()
                         .flatten()
                         .map(|r| r.gating);
-                dynamic_gating.or_else(|| function_gating_config.clone())
+                dynamic_gating.or_else(|| context.opts.gating.clone())
             } else {
                 None
+            };
+            let referenced_before_declaration = if gating.is_some() {
+                has_any_gating = true;
+                matches!(&cf.source.fn_node,
+                    FunctionNode::Function(function) if function.is_function_declaration()
+                    && function.id.as_ref().and_then(|id| id.symbol_id.get()).is_some_and(|symbol| {
+                        semantic.scoping().get_resolved_references(symbol).any(|reference| {
+                            semantic.nodes().get_node(reference.node_id()).kind().span().start < function.span.start
+                        })
+                    }))
+            } else {
+                false
             };
             OxcReplacement {
                 fn_scope_id: cf.source.fn_scope_id,
                 original_kind: cf.source.original_kind,
                 codegen_fn: cf.codegen_fn,
                 gating,
-                referenced_before_declaration: matches!(&cf.source.fn_node,
-                    FunctionNode::Function(function) if function.is_function_declaration()
-                    && function.id.as_ref().and_then(|id| id.symbol_id.get()).is_some_and(|symbol| {
-                        semantic.scoping().get_resolved_references(symbol).any(|reference| {
-                            semantic.nodes().get_node(reference.node_id()).kind().span().start < function.span.start
-                        })
-                    })),
+                referenced_before_declaration,
             }
         })
         .collect();
+
+    // Gated transforms call `context.new_uid` / `add_import_specifier` after
+    // `Semantic` is dropped, so materialize file symbols before returning.
+    if has_any_gating {
+        context.init_from_scope(&scope);
+    }
 
     // Drop the discovery results (and their borrows of `file.program`).
     drop(queue);

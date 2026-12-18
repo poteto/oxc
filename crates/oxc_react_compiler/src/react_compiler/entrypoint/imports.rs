@@ -28,6 +28,15 @@ pub struct NonLocalImportSpecifier<'a> {
     pub imported: Ident<'a>,
 }
 
+/// Program-wide UID collision state moved out of [`ProgramContext`] during
+/// `compile_fn` so `Environment` can borrow it immutably with zero cloning while
+/// `ProgramContext` remains mutably available for diagnostics.
+#[derive(Default)]
+pub struct UidTable<'a> {
+    pub known_referenced_names: IdentHashSet<'a>,
+    pub next_counters: FxHashMap<String, u32>,
+}
+
 /// Context for the program being compiled.
 /// Tracks compiled functions, generated names, and import requirements.
 /// Equivalent to ProgramContext class in Imports.ts.
@@ -48,7 +57,8 @@ pub struct ProgramContext<'a> {
     pub memo_cache_name: Option<Ident<'a>>,
 
     // Internal state
-    known_referenced_names: IdentHashSet<'a>,
+    uid_table: UidTable<'a>,
+    scope_seeded: bool,
     imports: FxHashMap<String, FxHashMap<String, NonLocalImportSpecifier<'a>>>,
 }
 
@@ -73,19 +83,28 @@ impl<'a> ProgramContext<'a> {
             instrument_gating_name: None,
             hook_guard_name: None,
             memo_cache_name: None,
-            known_referenced_names: IdentHashSet::default(),
+            uid_table: UidTable::default(),
+            scope_seeded: false,
             imports: FxHashMap::default(),
         }
     }
 
-    /// Initialize known referenced names from scope bindings.
-    /// Call this after construction to seed conflict detection with program scope bindings.
+    /// Materialize all file symbols into `known_referenced_names` lazily.
+    /// Only needed before paths that call `new_uid` after `Semantic` is dropped
+    /// (gated transforms) or build a fresh recursive `Semantic` (outlined components)
+    /// or register custom instrumentation/hook-guard imports.
     pub fn init_from_scope(&mut self, scope: &ScopeResolver<'_>) {
+        if self.scope_seeded {
+            return;
+        }
+        self.scope_seeded = true;
         // Register ALL bindings (not just program-scope) so that UID generation
         // avoids name conflicts with any binding in the file. This matches
         // Babel's generateUid() which checks all scopes.
         for symbol_id in scope.symbols() {
-            self.known_referenced_names.insert(scope.symbol_ident_in(symbol_id, self.allocator));
+            self.uid_table
+                .known_referenced_names
+                .insert(scope.symbol_ident_in(symbol_id, self.allocator));
         }
     }
 
@@ -96,7 +115,7 @@ impl<'a> ProgramContext<'a> {
 
     /// Check if a name conflicts with known references.
     pub fn has_reference(&self, name: &str) -> bool {
-        self.known_referenced_names.contains(name)
+        self.uid_table.known_referenced_names.contains(name)
     }
 
     /// Generate a unique identifier name that doesn't conflict with existing bindings.
@@ -114,11 +133,11 @@ impl<'a> ProgramContext<'a> {
                 uid = format_ident!(self.allocator, "{name}_{i}");
                 i += 1;
             }
-            self.known_referenced_names.insert(uid);
+            self.uid_table.known_referenced_names.insert(uid);
             uid
         } else if !self.has_reference(name) {
             let uid = Ident::from_str_in(name, &self.allocator);
-            self.known_referenced_names.insert(uid);
+            self.uid_table.known_referenced_names.insert(uid);
             uid
         } else {
             // Generate unique name with underscore prefix (similar to Babel's generateUid).
@@ -132,23 +151,25 @@ impl<'a> ProgramContext<'a> {
                 uid = format_ident!(self.allocator, "_{base}{i}");
                 i += 1;
             }
-            self.known_referenced_names.insert(uid);
+            self.uid_table.known_referenced_names.insert(uid);
             uid
         }
     }
 
     /// Reserve the memo cache import's local name (`_c`, `_c2`, ...) before compilation
-    /// so codegen can emit it directly. Also avoids names only referenced as globals
-    /// (Babel's `generateUid` checks `hasGlobal`); `known_referenced_names` cannot see
-    /// globals in functions that have not compiled yet. Mirrors `new_uid("_c")`.
+    /// so codegen can emit it directly. Uses a zero-allocation one-shot symbol scan
+    /// when file symbols have not been materialized yet.
     pub fn reserve_memo_cache_name(&mut self, scope: &ScopeResolver<'_>) {
         let mut name = Ident::from("_c");
         let mut i = 2;
-        while self.has_reference(&name) || scope.has_unresolved_reference(&name) {
+        while self.has_reference(&name)
+            || (!self.scope_seeded && scope.has_symbol_name_one_shot(&name))
+            || scope.has_unresolved_reference(&name)
+        {
             name = format_ident!(self.allocator, "_c{i}");
             i += 1;
         }
-        self.known_referenced_names.insert(name);
+        self.uid_table.known_referenced_names.insert(name);
         self.memo_cache_name = Some(name);
     }
 
@@ -194,26 +215,37 @@ impl<'a> ProgramContext<'a> {
     /// Register a name as referenced so future uid generation avoids it,
     /// copying into the program arena only if not already present.
     pub fn add_new_reference_str(&mut self, name: &str) {
-        if !self.known_referenced_names.contains(name) {
-            self.known_referenced_names.insert(Ident::from_str_in(name, &self.allocator));
+        if !self.uid_table.known_referenced_names.contains(name) {
+            self.uid_table.known_referenced_names.insert(Ident::from_str_in(name, &self.allocator));
         }
     }
 
-    /// Get the set of known referenced names for seeding per-function Environment UID generation.
-    pub fn known_referenced_names(&self) -> &IdentHashSet<'a> {
-        &self.known_referenced_names
+    /// Move the UID table out in O(1) so `compile_fn` can borrow it immutably
+    /// while mutating `context.diagnostics`. Must be paired with [`Self::restore_uid_table`].
+    pub(crate) fn take_uid_table(&mut self) -> UidTable<'a> {
+        std::mem::take(&mut self.uid_table)
     }
 
-    /// Merge UID names generated during a function compilation back into the program context,
-    /// copying newly generated scratch-arena strings into the program arena so subsequent
-    /// function compilations avoid collisions.
-    pub fn merge_uid_known_names(&mut self, names: &IdentHashSet<'_>) {
-        for name in names {
-            if !self.known_referenced_names.contains(name.as_str()) {
-                self.known_referenced_names
-                    .insert(Ident::from_str_in(name.as_str(), &self.allocator));
-            }
+    /// Restore the UID table after `compile_fn`, merging any references registered
+    /// on `self` while it was checked out as well as any newly generated UIDs and
+    /// monotonic counters from `Environment`.
+    pub(crate) fn restore_uid_table(
+        &mut self,
+        mut table: UidTable<'a>,
+        generated_uids: Vec<Ident<'a>>,
+        updated_counters: FxHashMap<String, u32>,
+    ) {
+        let pending = std::mem::take(&mut self.uid_table);
+        table.known_referenced_names.extend(pending.known_referenced_names);
+        table.known_referenced_names.extend(generated_uids);
+        for (base, next) in updated_counters {
+            table
+                .next_counters
+                .entry(base)
+                .and_modify(|cur| *cur = (*cur).max(next))
+                .or_insert(next);
         }
+        self.uid_table = table;
     }
 
     /// Check if there are any pending imports to add to the program.

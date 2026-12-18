@@ -19,7 +19,7 @@ use crate::react_compiler::entrypoint::imports::{
     get_react_compiler_runtime_module, has_memo_cache_function_import, validate_restricted_imports,
 };
 use crate::react_compiler::entrypoint::program::compile_program;
-use crate::react_compiler_hir::environment::CompilerWorkspace;
+use crate::react_compiler_hir::environment::{CompiledEnvironmentTemplate, CompilerWorkspace};
 
 pub use crate::diagnostics::{ErrorCategory, LintDiagnostic};
 pub use crate::react_compiler::entrypoint::compile_result::{
@@ -86,7 +86,7 @@ pub fn compile<'a>(
     allocator: &'a Allocator,
     options: PluginOptions,
 ) -> CompileResult<'a> {
-    run_compiler::<true>(program, semantic, allocator, options, None, None)
+    run_compiler::<true>(program, semantic, allocator, options, None, None, None)
 }
 
 /// Compile and append an outcome for each original function that was considered.
@@ -98,7 +98,8 @@ pub fn compile_with_outcomes<'a>(
     outcomes: &mut Vec<FunctionCompilationOutcome>,
 ) -> CompileResult<'a> {
     let start = outcomes.len();
-    let result = run_compiler::<true>(program, semantic, allocator, options, None, Some(outcomes));
+    let result =
+        run_compiler::<true>(program, semantic, allocator, options, None, None, Some(outcomes));
     if matches!(result, CompileResult::Fatal { .. }) {
         for outcome in &mut outcomes[start..] {
             if outcome.kind == FunctionCompilationOutcomeKind::Compiled {
@@ -116,6 +117,7 @@ fn run_compiler<'a, const EMIT: bool>(
     semantic: &Semantic<'_>,
     allocator: &'a Allocator,
     options: PluginOptions,
+    template: Option<&CompiledEnvironmentTemplate<'_>>,
     workspace: Option<&mut CompilerWorkspace>,
     outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
 ) -> CompileResult<'a> {
@@ -127,9 +129,10 @@ fn run_compiler<'a, const EMIT: bool>(
 
     // Blocklisted imports bail out the whole file. Whether that aborts the
     // surrounding transform is controlled by `panic_threshold`.
-    if let Some(diagnostics) =
-        validate_restricted_imports(program, &options.environment.validate_blocklisted_imports)
-    {
+    let blocklisted = template.map_or(&options.environment.validate_blocklisted_imports, |t| {
+        &t.config().validate_blocklisted_imports
+    });
+    if let Some(diagnostics) = validate_restricted_imports(program, blocklisted) {
         return if diagnostics::should_panic(&diagnostics, options.panic_threshold) {
             CompileResult::Fatal { diagnostics }
         } else {
@@ -137,7 +140,7 @@ fn run_compiler<'a, const EMIT: bool>(
         };
     }
 
-    compile_program::<EMIT>(allocator, semantic, program, options, workspace, outcomes)
+    compile_program::<EMIT>(allocator, semantic, program, options, template, workspace, outcomes)
 }
 
 /// Lint a pre-parsed program — like [`compile`] but read-only: it collects
@@ -151,7 +154,7 @@ pub fn lint<'a>(
     allocator: &'a Allocator,
     options: PluginOptions,
 ) -> LintResult {
-    lint_impl(program, semantic, allocator, options, None)
+    lint_impl(program, semantic, allocator, options, None, None)
 }
 
 fn lint_impl<'a>(
@@ -159,15 +162,17 @@ fn lint_impl<'a>(
     semantic: &Semantic<'_>,
     allocator: &'a Allocator,
     mut options: PluginOptions,
+    template: Option<&CompiledEnvironmentTemplate<'_>>,
     workspace: Option<&mut CompilerWorkspace>,
 ) -> LintResult {
     options.no_emit = true;
 
-    let (diagnostics, fatal) =
-        match run_compiler::<false>(program, semantic, allocator, options, workspace, None) {
-            CompileResult::Success { diagnostics, .. } => (diagnostics, false),
-            CompileResult::Fatal { diagnostics } => (diagnostics, true),
-        };
+    let (diagnostics, fatal) = match run_compiler::<false>(
+        program, semantic, allocator, options, template, workspace, None,
+    ) {
+        CompileResult::Success { diagnostics, .. } => (diagnostics, false),
+        CompileResult::Fatal { diagnostics } => (diagnostics, true),
+    };
     let diagnostics = diagnostics.into_vec().into_iter().map(diagnostics::categorize).collect();
     LintResult { diagnostics, fatal }
 }

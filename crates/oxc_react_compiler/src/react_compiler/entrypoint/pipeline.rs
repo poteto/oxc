@@ -10,12 +10,14 @@
 
 use oxc_allocator::Allocator;
 use oxc_diagnostics::Diagnostics;
+use oxc_str::Ident;
+use rustc_hash::FxHashMap;
 
 use crate::diagnostics;
 use crate::react_compiler_hir::environment::{
-    CompilerWorkspace, Environment, EnvironmentBuffers, OutputMode,
+    CompiledEnvironmentTemplate, CompilerWorkspace, Environment, EnvironmentBuffers, OutputMode,
 };
-use crate::react_compiler_hir::environment_config::{EnvironmentConfig, ExhaustiveEffectDepsMode};
+use crate::react_compiler_hir::environment_config::ExhaustiveEffectDepsMode;
 use crate::react_compiler_hir::{
     HirFunction, InstructionValue, ReactFunctionType, assert_consistent_identifiers,
     assert_terminal_preds_exist, assert_terminal_successors_exist, assert_valid_block_nesting,
@@ -89,7 +91,7 @@ use crate::react_compiler_validation::validate_use_memo;
 use crate::scope::*;
 
 use super::compile_result::FunctionCompile;
-use super::imports::ProgramContext;
+use super::imports::{ProgramContext, UidTable};
 use crate::options::CompilerOutputMode;
 
 /// Run the compilation pipeline on a single function.
@@ -106,7 +108,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
     scope: &ScopeResolver<'_>,
     fn_type: ReactFunctionType,
     mode: CompilerOutputMode,
-    env_config: &EnvironmentConfig,
+    template: &CompiledEnvironmentTemplate<'_>,
     context: &mut ProgramContext<'a>,
     workspace: &mut CompilerWorkspace,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
@@ -118,7 +120,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
             scope,
             fn_type,
             mode,
-            env_config,
+            template,
             context,
             scratch,
             env_buffers,
@@ -129,34 +131,54 @@ pub fn compile_fn<'a, const EMIT: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_fn_in_scratch<'a: 'ir, 'ir, const EMIT: bool>(
+fn compile_fn_in_scratch<'a: 'ir, 's: 'ir, 'tpl: 'ir, 'ir, const EMIT: bool>(
     ast: &oxc_ast::builder::AstBuilder<'a>,
     func: &FunctionNode<'_, 'a>,
-    scope: &ScopeResolver<'_>,
+    scope: &'s ScopeResolver<'s>,
     fn_type: ReactFunctionType,
     mode: CompilerOutputMode,
-    env_config: &EnvironmentConfig,
+    template: &'ir CompiledEnvironmentTemplate<'tpl>,
     context: &mut ProgramContext<'a>,
     scratch: &'ir Allocator,
     env_buffers: &mut EnvironmentBuffers,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
-    let mut env = Environment::with_config_and_buffers(scratch, env_config.clone(), env_buffers);
-    env.fn_type = fn_type;
-    env.output_mode = match mode {
-        CompilerOutputMode::Ssr => OutputMode::Ssr,
-        CompilerOutputMode::Client => OutputMode::Client,
-        CompilerOutputMode::Lint => OutputMode::Lint,
-    };
-    env.instrument_fn_name = context.instrument_fn_name;
-    env.instrument_gating_name = context.instrument_gating_name;
-    env.hook_guard_name = context.hook_guard_name;
-    env.memo_cache_name = context.memo_cache_name;
-    if EMIT {
-        env.seed_uid_known_names(context.known_referenced_names());
-    }
+    let uid_table = context.take_uid_table();
+    let (result, generated_uids, updated_counters) = {
+        let mut env = Environment::from_template_and_buffers(scratch, template, env_buffers);
+        env.fn_type = fn_type;
+        env.output_mode = match mode {
+            CompilerOutputMode::Ssr => OutputMode::Ssr,
+            CompilerOutputMode::Client => OutputMode::Client,
+            CompilerOutputMode::Lint => OutputMode::Lint,
+        };
+        env.instrument_fn_name = context.instrument_fn_name;
+        env.instrument_gating_name = context.instrument_gating_name;
+        env.hook_guard_name = context.hook_guard_name;
+        env.memo_cache_name = context.memo_cache_name;
+        if EMIT {
+            env.set_external_uid_context(
+                &uid_table.known_referenced_names,
+                &uid_table.next_counters,
+                scope,
+            );
+        }
 
-    let result = run_compile_fn::<EMIT>(ast, func, scope, context, &mut env);
-    env.recycle_buffers(env_buffers);
+        let result = run_compile_fn::<EMIT>(ast, func, scope, context, &uid_table, &mut env);
+        let (generated_uids, updated_counters) = if EMIT {
+            let (raw_uids, counters) = env.take_local_uid_updates();
+            let copied: Vec<Ident<'a>> = raw_uids
+                .into_iter()
+                .filter(|name| !uid_table.known_referenced_names.contains(name.as_str()))
+                .map(|name| Ident::from_str_in(name.as_str(), ast))
+                .collect();
+            (copied, counters)
+        } else {
+            (Vec::new(), FxHashMap::default())
+        };
+        env.recycle_buffers(env_buffers);
+        (result, generated_uids, updated_counters)
+    };
+    context.restore_uid_table(uid_table, generated_uids, updated_counters);
     result
 }
 
@@ -166,6 +188,7 @@ fn run_compile_fn<'a: 'ir, 'ir, const EMIT: bool>(
     func: &FunctionNode<'_, 'a>,
     scope: &ScopeResolver<'_>,
     context: &mut ProgramContext<'a>,
+    uid_table: &UidTable<'a>,
     env: &mut Environment<'ir>,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
     let mut hir = lower(func, scope, env)?;
@@ -231,8 +254,11 @@ fn run_compile_fn<'a: 'ir, 'ir, const EMIT: bool>(
     // covers callbacks that run during that render. Async hooks are not
     // components and stay checked. The upstream React Compiler does not
     // special-case this (facebook/react#34834).
-    if hir.is_async && env.fn_type == ReactFunctionType::Component {
-        env.config.validate_no_impure_functions_in_render = false;
+    if hir.is_async
+        && env.fn_type == ReactFunctionType::Component
+        && env.config.validate_no_impure_functions_in_render
+    {
+        env.config.to_mut().validate_no_impure_functions_in_render = false;
     }
 
     analyse_functions(&mut hir, env, &mut |_inner_func, _inner_env| {})?;
@@ -308,7 +334,7 @@ fn run_compile_fn<'a: 'ir, 'ir, const EMIT: bool>(
                 validate_exhaustive_dependencies(&mut hir, env)?;
             }
         }
-        return finish_lint_fn::<EMIT>(env, context);
+        return finish_lint_fn(env);
     }
 
     infer_reactive_places(&mut hir, env)?;
@@ -412,7 +438,9 @@ fn run_compile_fn<'a: 'ir, 'ir, const EMIT: bool>(
 
     if EMIT {
         for name in &unique_identifiers {
-            context.add_new_reference_str(name.as_str());
+            if !uid_table.known_referenced_names.contains(name.as_str()) {
+                context.add_new_reference_str(name.as_str());
+            }
         }
     }
 
@@ -457,19 +485,7 @@ fn run_compile_fn<'a: 'ir, 'ir, const EMIT: bool>(
     }
 
     if env.has_errors() {
-        // Merge UIDs even on error: in TS, Babel's scope.generateUid() permanently
-        // registers names in the scope's `uids` map regardless of whether the function
-        // compilation succeeds or fails. Without this merge, failed compilations would
-        // "leak" _temp names that subsequent successful compilations wouldn't see,
-        // causing numbering mismatches vs TS.
-        if EMIT && let Some(uid_names) = env.take_uid_known_names() {
-            context.merge_uid_known_names(&uid_names);
-        }
         return Err(env.take_errors());
-    }
-
-    if EMIT && let Some(uid_names) = env.take_uid_known_names() {
-        context.merge_uid_known_names(&uid_names);
     }
 
     if let Some(reason) = env.skip_compilation_reason {
@@ -507,21 +523,12 @@ fn calls_effect_hook(hir: &HirFunction<'_>, env: &Environment<'_>) -> bool {
     })
 }
 
-fn finish_lint_fn<'a, const EMIT: bool>(
-    env: &mut Environment<'_>,
-    context: &mut ProgramContext<'a>,
-) -> Result<FunctionCompile<'a>, Diagnostics> {
+fn finish_lint_fn<'a>(env: &mut Environment<'_>) -> Result<FunctionCompile<'a>, Diagnostics> {
     if env.config.throw_unknown_exception_testonly {
         return Err(Diagnostics::from(diagnostics::invariant_unexpected_error()));
     }
     if env.has_errors() {
-        if EMIT && let Some(uid_names) = env.take_uid_known_names() {
-            context.merge_uid_known_names(&uid_names);
-        }
         return Err(env.take_errors());
-    }
-    if EMIT && let Some(uid_names) = env.take_uid_known_names() {
-        context.merge_uid_known_names(&uid_names);
     }
     Ok(env.skip_compilation_reason.map_or(FunctionCompile::Analyzed, FunctionCompile::Skipped))
 }

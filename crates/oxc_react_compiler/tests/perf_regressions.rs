@@ -402,7 +402,6 @@ fn perf_enter_ssa_cfg_many_sequential_blocks_fixture() {
 }
 
 #[test]
-#[should_panic(expected = "multi-component lowering heap-bytes ratio")]
 fn perf_multi_component_linear_lowering_scaling() {
     let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::tsx().with_module(true);
