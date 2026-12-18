@@ -93,3 +93,18 @@ function useConditional() {
 
     Tester::new(Hooks::NAME, Hooks::PLUGIN, pass, fail).test_and_snapshot();
 }
+
+#[test]
+fn hooks_prefilter_handles_comments_nbsp_and_asi() {
+    use crate::tester::Tester;
+
+    let fail = vec![
+        "export function useA(cond: boolean) {\n  if (cond) {\n    // Initialize state.\n    React.useState(0);\n  }\n}\n",
+        "export function useB(cond: boolean) {\n  if (cond) {\n    // Call the hook function\n    useState(0);\n  }\n}\n",
+        "export function useC(cond: boolean) {\n  if (cond) {\n    React // ns\n      .useState(0);\n  }\n}\n",
+        "export function useD(cond: boolean) {\n  if (cond) {\n    const x = 1.\n    React.useState(0);\n    return x;\n  }\n}\n",
+        "export function useE(cond: boolean) {\n  if (cond) {\n    \u{00A0}useState(0);\n  }\n}\n",
+    ];
+
+    Tester::new(Hooks::NAME, Hooks::PLUGIN, vec![], fail).test();
+}

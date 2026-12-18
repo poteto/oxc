@@ -779,3 +779,91 @@ fn unicode_whitespace_before_eslint_suppression_bails_out() {
         );
     }
 }
+
+#[test]
+fn large_non_jsx_hook_prefilter_handles_comments_nbsp_and_asi() {
+    use oxc_react_compiler::{CompilationMode, lint};
+    use std::fmt::Write as _;
+
+    // Exceed the 16 KiB SIMD hook prefilter threshold with non-JSX TypeScript helpers.
+    let mut padding = String::with_capacity(20 * 1024);
+    for i in 0..400 {
+        let _ =
+            writeln!(padding, "export function Helper{i}(x: number): number {{ return x + {i}; }}");
+    }
+    assert!(padding.len() > 16 * 1024);
+
+    let variants: &[(&str, &str, &str)] = &[
+        (
+            "comment_period",
+            "// Initialize state.\n  React.useState(0);",
+            "// Initialize state.\n  if (cond) { React.useState(0); }",
+        ),
+        (
+            "comment_function",
+            "// Call the hook function\n  useState(0);",
+            "// Call the hook function\n  if (cond) { useState(0); }",
+        ),
+        (
+            "comment_ns_member",
+            "React // ns\n    .useState(0);",
+            "if (cond) { React // ns\n    .useState(0); }",
+        ),
+        (
+            "asi_trailing_decimal",
+            "const x = 1.\n  React.useState(0);",
+            "if (cond) { const x = 1.\n    React.useState(0); }",
+        ),
+        ("nbsp_before_hook", "\u{00A0}useState(0);", "if (cond) { \u{00A0}useState(0); }"),
+    ];
+
+    let st = SourceType::ts().with_module(true);
+    for &(name, valid_call, cond_call) in variants {
+        let compile_src = format!(
+            "{padding}\nexport function useValid(x: number) {{\n  {valid_call}\n  const a = {{ x }};\n  return a;\n}}\n"
+        );
+        let compile_opts =
+            PluginOptions { compilation_mode: CompilationMode::Infer, ..PluginOptions::default() };
+        let allocator = Allocator::default();
+        let (_prog, res) = transform_source(&compile_src, st, &allocator, compile_opts);
+        assert!(res.changed, "{name}: >16 KiB non-JSX hook must compile");
+
+        let lint_src =
+            format!("{padding}\nexport function useBad(cond: boolean) {{\n  {cond_call}\n}}\n");
+        let allocator2 = Allocator::default();
+        let parsed = Source::from_str(&lint_src, st, &allocator2).parse();
+        assert!(parsed.diagnostics.is_empty());
+        let sem = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+        let lint_opts =
+            PluginOptions { lint_skip_reactive_scope_passes: true, ..PluginOptions::default() };
+        let lint_res = lint(&parsed.program, &sem, &allocator2, lint_opts);
+        assert!(
+            !lint_res.diagnostics.is_empty(),
+            "{name}: >16 KiB non-JSX conditional hook must report lint diagnostics"
+        );
+    }
+}
+
+#[test]
+fn jsx_param_default_and_using_preserve_lowering_invariant_diagnostics() {
+    let cases = [
+        (
+            "jsx_param_default_destructured_catch",
+            "function Component(x = <div />) {\n  try { foo(); } catch ({ a }) { bar(a); }\n  return x;\n}\n",
+        ),
+        (
+            "using_nested_destructured_catch",
+            "function Component() {\n  using x = getRes();\n  const f = () => { try { foo(); } catch ({ a }) { bar(a); } };\n  return <div onClick={f} />;\n}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let allocator = Allocator::default();
+        let (_prog, result) = transform_source(source, SourceType::tsx(), &allocator, options());
+        assert!(!result.changed, "{name}: must not rewrite");
+        assert!(
+            result.diagnostics.iter().any(|d| d.code.number.as_deref() == Some("Invariant")),
+            "{name}: lowering Invariant diagnostic must not be swallowed, got {:?}",
+            result.diagnostics
+        );
+    }
+}

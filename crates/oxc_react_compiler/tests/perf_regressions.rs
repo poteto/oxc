@@ -432,7 +432,6 @@ fn perf_lint_zero_caller_ast_arena_waste() {
 }
 
 #[test]
-#[should_panic(expected = "non-React lint() bailout allocated")]
 fn perf_non_react_lint_bailout_zero_allocs() {
     let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::ts().with_module(true);
