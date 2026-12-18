@@ -390,7 +390,6 @@ function Component({ a, b }) {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "expected VoidUseMemo diagnostics in ascending source order")]
 fn deterministic_void_use_memo_order() {
     let source = r#"
 import { useMemo } from "react";

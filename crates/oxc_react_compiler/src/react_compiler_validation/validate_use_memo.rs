@@ -13,6 +13,7 @@ use crate::react_compiler_hir::{
     FunctionId, HirFunction, Identifier, IdentifierId, InstructionValue, ParamPattern, Place,
     PlaceOrSpread, PropertyLiteral, ReturnVariant, Terminal,
 };
+use crate::react_compiler_utils::FxIndexMap;
 use oxc_span::Span;
 
 /// Validates useMemo() usage patterns.
@@ -46,8 +47,8 @@ fn validate_use_memo_impl(
     let mut use_memos: FxHashSet<IdentifierId> = FxHashSet::default();
     let mut react: FxHashSet<IdentifierId> = FxHashSet::default();
     let mut func_exprs: FxHashMap<IdentifierId, FuncExprInfo> = FxHashMap::default();
-    let mut unused_use_memos: FxHashMap<IdentifierId, (Span, Option<String>)> =
-        FxHashMap::default();
+    let mut unused_use_memos: FxIndexMap<IdentifierId, (Span, Option<String>)> =
+        FxIndexMap::default();
 
     for (_block_id, block) in &func.body.blocks {
         for &instr_id in &block.instructions {
@@ -55,10 +56,10 @@ fn validate_use_memo_impl(
             let lvalue = &instr.lvalue;
             let value = &instr.value;
 
-            // Remove used operands from unused_use_memos
+            // Remove used operands from unused_use_memos (preserving insertion order)
             if !unused_use_memos.is_empty() {
                 for operand_id in each_instruction_value_operand_ids(value, functions) {
-                    unused_use_memos.remove(&operand_id);
+                    unused_use_memos.shift_remove(&operand_id);
                 }
             }
 
@@ -122,7 +123,7 @@ fn validate_use_memo_impl(
         // Check terminal operands for unused_use_memos
         if !unused_use_memos.is_empty() {
             for operand_id in each_terminal_operand_ids(&block.terminal) {
-                unused_use_memos.remove(&operand_id);
+                unused_use_memos.shift_remove(&operand_id);
             }
         }
     }
@@ -145,7 +146,7 @@ fn handle_possible_use_memo_call(
     void_memo_errors: &mut Diagnostics,
     use_memos: &FxHashSet<IdentifierId>,
     func_exprs: &FxHashMap<IdentifierId, FuncExprInfo>,
-    unused_use_memos: &mut FxHashMap<IdentifierId, (Span, Option<String>)>,
+    unused_use_memos: &mut FxIndexMap<IdentifierId, (Span, Option<String>)>,
     callee: &Place,
     args: &[PlaceOrSpread],
     lvalue: &Place,
