@@ -1,0 +1,41 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/switch-parenthesized-global-propertyload-case-test.js
+---
+import { c as _c } from "react/compiler-runtime";
+const Values = { Property: 1 };
+function Component(props) {
+	const $ = _c(2);
+	switch (props.value) {
+		case Values.Property: {
+			let t0;
+			if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+				t0 = <div>yes</div>;
+				$[0] = t0;
+			} else {
+				t0 = $[0];
+			}
+			return t0;
+		}
+		default: {
+			let t0;
+			if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+				t0 = <div>no</div>;
+				$[1] = t0;
+			} else {
+				t0 = $[1];
+			}
+			return t0;
+		}
+	}
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{ value: 1 }],
+	sequentialRenders: [
+		{ value: 1 },
+		{ value: 1 },
+		{ value: 2 },
+		{ value: 1 }
+	]
+};

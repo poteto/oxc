@@ -6919,14 +6919,14 @@ fn is_reorderable_expression(
             // Allow member expressions where the innermost object is a global or module-local
             let mut inner = expr;
             loop {
-                inner = match inner {
+                inner = match inner.without_parentheses() {
                     oxc::Expression::StaticMemberExpression(m) => &m.object,
                     oxc::Expression::ComputedMemberExpression(m) => &m.object,
                     oxc::Expression::PrivateFieldExpression(m) => &m.object,
                     _ => break,
                 };
             }
-            if let oxc::Expression::Identifier(ident) = inner {
+            if let oxc::Expression::Identifier(ident) = inner.without_parentheses() {
                 match builder.scope().resolve_reference(ident) {
                     None => true, // global
                     Some(symbol_id) => {

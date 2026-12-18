@@ -33,18 +33,12 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     // Incomplete loop-phi fixpoint in `constant_propagation.rs` (dead `if (false)` unlocks a 2nd pass)
     (RelationId::Mr2aDeadBranch, "allow-mutate-global-in-effect-fixpoint.js"),
     // =========================================================================
-    // MR3b-expr: Redundant parens on value/member expressions (5 entries)
+    // MR3b-expr: Redundant parens on value/member expressions (2 entries)
     // =========================================================================
     // Parenthesized subexpression (`preserve_parens`): `lower_reused_operand` (`build_hir.rs:1218`) omits `.without_parentheses()` on `(ref).current++`
     (RelationId::Mr3bParenExpr, "default-parameter-captures-non-plain-ref-param.js"),
     // Parenthesized subexpression (`preserve_parens`): `lower_member_expression_impl` (`build_hir.rs:1043`) omits `.without_parentheses()` on `x[(0)]`
     (RelationId::Mr3bParenExpr, "preserve-memo-validation/useMemo-dep-array-literal-access.ts"),
-    // `is_reorderable_expression` (`build_hir.rs:6059`) member loop stops on `ParenthesizedExpression` in `switch` case
-    (RelationId::Mr3bParenExpr, "switch-global-propertyload-case-test.js"),
-    // `is_reorderable_expression` (`build_hir.rs:6059`) member loop stops on `ParenthesizedExpression` in default param
-    (RelationId::Mr3bParenExpr, "todo-round3_promote_used_temps.js"),
-    // `is_reorderable_expression` (`build_hir.rs:6059`) member loop stops on `ParenthesizedExpression` in `switch` case
-    (RelationId::Mr3bParenExpr, "ts-enum-inline-switch-case.tsx"),
     // =========================================================================
     // MR7b-as-any: Refined TS `as any` casts on pure subexpressions (44 entries)
     // =========================================================================

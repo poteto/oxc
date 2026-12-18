@@ -128,7 +128,6 @@ function Component(props) {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "expected clean compile for `case (Global).Prop:`")]
 fn parenthesized_switch_case_reorderable() {
     let source = r#"
 function Component(props) {
