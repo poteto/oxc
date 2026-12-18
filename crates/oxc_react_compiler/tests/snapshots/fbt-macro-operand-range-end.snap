@@ -1,0 +1,44 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/fbt-macro-operand-range-end.js
+---
+import { c as _c } from "react/compiler-runtime";
+import fbt from "fbt";
+function Component(t0) {
+	const $ = _c(7);
+	const { items, suffix } = t0;
+	let label;
+	let names;
+	if ($[0] !== items || $[1] !== suffix) {
+		names = [];
+		for (const item of items) {
+			names.push(item);
+		}
+		label = fbt("Items: " + fbt.param("names", names.join(",")), "item list");
+		names.push(suffix);
+		$[0] = items;
+		$[1] = suffix;
+		$[2] = label;
+		$[3] = names;
+	} else {
+		label = $[2];
+		names = $[3];
+	}
+	let t1;
+	if ($[4] !== label || $[5] !== names.length) {
+		t1 = <div>{label}:{names.length}</div>;
+		$[4] = label;
+		$[5] = names.length;
+		$[6] = t1;
+	} else {
+		t1 = $[6];
+	}
+	return t1;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		items: ["a", "b"],
+		suffix: "c"
+	}]
+};

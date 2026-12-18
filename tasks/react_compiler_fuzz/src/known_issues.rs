@@ -149,14 +149,6 @@ pub fn match_known_issue(
             Some("KNOWN-IR-infer-aliasing-ranges-half-unset-start")
         }
 
-        // `memoize_fbt_and_macro_operands_in_same_scope` expands `scope.range.start`
-        // without expanding `scope.range.end`.
-        (_, OracleKind::IrVerification)
-            if sig.message == "21_memoize_fbt_and_macro_operands:D2b (outer)" =>
-        {
-            Some("KNOWN-IR-memoize-fbt-scope-range-end")
-        }
-
         // Experimental `enable_forest` leaves a referenced non-empty scope without a
         // `Scope`/`PrunedScope` terminal on non-final switch defaults (`D4d`).
         (FuzzProfile::Experimental, OracleKind::IrVerification)

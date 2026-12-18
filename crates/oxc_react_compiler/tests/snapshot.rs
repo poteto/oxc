@@ -473,15 +473,6 @@ fn run_ir_invariants() {
             invariants: &["B4d"],
             fixtures: &["ssr/ssr-use-reducer-initializer.js", "ssr/ssr-use-reducer.js"],
         },
-        // `memoize_fbt_and_macro_operands_in_same_scope` expands `scope.range.start`
-        // without expanding `scope.range.end`.
-        AllowlistGroup {
-            bug_id: "fbt-scope-range-end",
-            pass: "21_memoize_fbt_and_macro_operands",
-            scope: VerifyFunctionScope::Outer,
-            invariants: &["D2b"],
-            fixtures: &["method-call-scope-merge-mutable-range-sync.js"],
-        },
         // Pre-existing `build_reactive_function` bug: emits a labeled break to a
         // non-enclosing label (`E1a`), which `assert_well_formed_break_targets`
         // immediately rejects with an `Invariant` diagnostic.

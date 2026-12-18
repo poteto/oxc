@@ -18,7 +18,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::react_compiler_hir::environment::Environment;
 use crate::react_compiler_hir::visitors;
 use crate::react_compiler_hir::{
-    HirFunction, IdentifierId, InstructionValue, JsxTag, PrimitiveValue, PropertyLiteral, ScopeId,
+    EvaluationOrder, HirFunction, IdentifierId, InstructionValue, JsxTag, PrimitiveValue,
+    PropertyLiteral, ScopeId,
 };
 
 /// Whether a macro requires its arguments to be transitively inlined (e.g., fbt)
@@ -310,19 +311,33 @@ fn merge_macro_arguments(
 /// Also syncs mutable_range for all identifiers in this scope whose range matched
 /// the old scope range. In TS, identifier.mutableRange shares the same object as
 /// scope.range, so mutations are automatically visible; in Rust we must propagate.
+/// Unlike the TS implementation, also expand `scope.range.end` so merged operand
+/// ranges stay contained within their scope's range.
 /// Equivalent to TS `expandFbtScopeRange`.
 fn expand_fbt_scope_range(env: &mut Environment, scope_id: ScopeId, operand_id: IdentifierId) {
-    let extend_start = env.identifiers[operand_id].mutable_range.start;
-    if extend_start == 0 {
+    let operand_range = env.identifiers[operand_id].mutable_range;
+    if operand_range.start == EvaluationOrder::UNSET && operand_range.end == EvaluationOrder::UNSET
+    {
         return;
     }
     let old_range_id = env.scopes[scope_id].range.id;
     let old_start = env.scopes[scope_id].range.start;
-    let new_start = old_start.min(extend_start);
-    if new_start == old_start {
+    let old_end = env.scopes[scope_id].range.end;
+    let new_start = if operand_range.start != EvaluationOrder::UNSET {
+        old_start.min(operand_range.start)
+    } else {
+        old_start
+    };
+    let new_end = if operand_range.end != EvaluationOrder::UNSET {
+        old_end.max(operand_range.end)
+    } else {
+        old_end
+    };
+    if new_start == old_start && new_end == old_end {
         return;
     }
     env.scopes[scope_id].range.start = new_start;
+    env.scopes[scope_id].range.end = new_end;
     let new_range = env.scopes[scope_id].range;
     for ident in &mut env.identifiers {
         if ident.scope == Some(scope_id) && ident.mutable_range.id == old_range_id {
