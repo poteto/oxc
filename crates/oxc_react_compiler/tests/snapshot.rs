@@ -482,54 +482,6 @@ fn run_ir_invariants() {
             invariants: &["D2b"],
             fixtures: &["method-call-scope-merge-mutable-range-sync.js"],
         },
-        // `outline_jsx` splices unnumbered `LoadGlobal`/`JsxExpression` nodes with
-        // `Effect::Unknown` and `[0:0]` ranges into inner functions, emits unnumbered
-        // and out-of-order `EvaluationOrder`s into outlined JSX functions, and those
-        // missing effects/ranges carry into `outline_functions` when the caller is outlined.
-        AllowlistGroup {
-            bug_id: "outline_jsx-inner",
-            pass: "22_outline_jsx",
-            scope: VerifyFunctionScope::Inner,
-            invariants: &["A8a", "C1a", "C2d"],
-            fixtures: ALLOWLIST_OUTLINE_JSX_ALL,
-        },
-        AllowlistGroup {
-            bug_id: "outline_jsx-outlined-unset",
-            pass: "22b_outlined_jsx_fn",
-            scope: VerifyFunctionScope::Outlined,
-            invariants: &["A8a"],
-            fixtures: ALLOWLIST_OUTLINE_JSX_ALL,
-        },
-        AllowlistGroup {
-            bug_id: "outline_jsx-outlined-decreasing",
-            pass: "22b_outlined_jsx_fn",
-            scope: VerifyFunctionScope::Outlined,
-            invariants: &["A8c"],
-            fixtures: &[
-                "jsx-outlining-child-stored-in-id.js",
-                "jsx-outlining-dup-key-diff-value.js",
-                "jsx-outlining-dupe-attr-after-rename.js",
-                "jsx-outlining-dupe-key-dupe-component.js",
-                "jsx-outlining-duplicate-prop.js",
-                "jsx-outlining-jsx-stored-in-id.js",
-                "jsx-outlining-recompiles-outlined-component.js",
-                "jsx-outlining-separate-nested.js",
-                "jsx-outlining-simple.js",
-                "jsx-outlining-with-non-jsx-children.js",
-                "shadowed-symbol-jsx-outlining.js",
-            ],
-        },
-        AllowlistGroup {
-            bug_id: "outline_jsx-carried-to-outline_functions",
-            pass: "24b_outlined_fn",
-            scope: VerifyFunctionScope::Outlined,
-            invariants: &["C1a", "C2d"],
-            fixtures: &[
-                "jsx-outlining-hyphenated-attr.js",
-                "jsx-outlining-safe-binding-names.js",
-                "shadowed-symbol-jsx-outlining.js",
-            ],
-        },
         // Pre-existing `build_reactive_function` bug: emits a labeled break to a
         // non-enclosing label (`E1a`), which `assert_well_formed_break_targets`
         // immediately rejects with an `Invariant` diagnostic.
@@ -639,23 +591,6 @@ fn run_ir_invariants() {
         stale.join("\n")
     );
 }
-
-#[cfg(feature = "verify_ir")]
-const ALLOWLIST_OUTLINE_JSX_ALL: &[&str] = &[
-    "jsx-outlining-child-stored-in-id.js",
-    "jsx-outlining-dup-key-diff-value.js",
-    "jsx-outlining-dupe-attr-after-rename.js",
-    "jsx-outlining-dupe-key-dupe-component.js",
-    "jsx-outlining-duplicate-prop.js",
-    "jsx-outlining-hyphenated-attr.js",
-    "jsx-outlining-jsx-stored-in-id.js",
-    "jsx-outlining-recompiles-outlined-component.js",
-    "jsx-outlining-safe-binding-names.js",
-    "jsx-outlining-separate-nested.js",
-    "jsx-outlining-simple.js",
-    "jsx-outlining-with-non-jsx-children.js",
-    "shadowed-symbol-jsx-outlining.js",
-];
 
 #[cfg(feature = "verify_ir")]
 const ALLOWLIST_PRUNE_LABELS_IMPLICIT_BREAK: &[&str] = &[

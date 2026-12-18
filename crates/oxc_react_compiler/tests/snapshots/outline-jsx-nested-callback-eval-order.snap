@@ -1,0 +1,83 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/outline-jsx-nested-callback-eval-order.js
+---
+import { c as _c } from "react/compiler-runtime";
+// @enableJsxOutlining
+function Component(t0) {
+	const $ = _c(7);
+	const { items, label } = t0;
+	let t1;
+	if ($[0] !== label) {
+		t1 = (item) => {
+			const t2 = item.name;
+			const t3 = item.count;
+			const T0 = _temp;
+			return <T0 t={t2} t1={t3} p={label} />;
+		};
+		$[0] = label;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const renderRow = t1;
+	let t2;
+	if ($[2] !== items || $[3] !== renderRow) {
+		t2 = items.map(renderRow);
+		$[2] = items;
+		$[3] = renderRow;
+		$[4] = t2;
+	} else {
+		t2 = $[4];
+	}
+	let t3;
+	if ($[5] !== t2) {
+		t3 = <section>{t2}</section>;
+		$[5] = t2;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	return t3;
+}
+function _temp(t0) {
+	const $ = _c(8);
+	const { "t": t, "t1": t1, "p": p } = t0;
+	let t2;
+	if ($[0] !== t) {
+		t2 = <span>{t}</span>;
+		$[0] = t;
+		$[1] = t2;
+	} else {
+		t2 = $[1];
+	}
+	let t3;
+	if ($[2] !== t1) {
+		t3 = <em>{t1}</em>;
+		$[2] = t1;
+		$[3] = t3;
+	} else {
+		t3 = $[3];
+	}
+	let t4;
+	if ($[4] !== p || $[5] !== t2 || $[6] !== t3) {
+		t4 = <div data-label={p}>{t2}{t3}</div>;
+		$[4] = p;
+		$[5] = t2;
+		$[6] = t3;
+		$[7] = t4;
+	} else {
+		t4 = $[7];
+	}
+	return t4;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		items: [{
+			name: "a",
+			count: 1
+		}],
+		label: "rows"
+	}]
+};

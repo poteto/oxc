@@ -157,24 +157,6 @@ pub fn match_known_issue(
             Some("KNOWN-IR-memoize-fbt-scope-range-end")
         }
 
-        // `outline_jsx` splices unnumbered/out-of-order `LoadGlobal`/`JsxExpression`
-        // nodes with `Effect::Unknown` and `[0:0]` ranges into inner/outlined functions
-        // (and carries those missing effects/ranges into `outline_functions`).
-        (FuzzProfile::Outlining, OracleKind::IrVerification)
-            if matches!(
-                sig.message.as_str(),
-                "22_outline_jsx:A8a (inner)"
-                    | "22_outline_jsx:C1a (inner)"
-                    | "22_outline_jsx:C2d (inner)"
-                    | "22b_outlined_jsx_fn:A8a (outlined)"
-                    | "22b_outlined_jsx_fn:A8c (outlined)"
-                    | "24b_outlined_fn:C1a (outlined)"
-                    | "24b_outlined_fn:C2d (outlined)"
-            ) =>
-        {
-            Some("KNOWN-IR-outline-jsx-unnumbered-nodes")
-        }
-
         // Experimental `enable_forest` leaves a referenced non-empty scope without a
         // `Scope`/`PrunedScope` terminal on non-final switch defaults (`D4d`).
         (FuzzProfile::Experimental, OracleKind::IrVerification)
@@ -204,10 +186,8 @@ fn is_state_setter_name(name: &str) -> bool {
 
 /// Fixtures skipped by default in fast smoke/mutation sweeps because they are
 /// intentionally oversized stress fixtures for fast debug runs.
-pub const KNOWN_PATHOLOGICAL_FIXTURES: [&str; 2] = [
-    "cfg-many-sequential-blocks.js",
-    "error.todo-member-expression-chain-too-long.js",
-];
+pub const KNOWN_PATHOLOGICAL_FIXTURES: [&str; 2] =
+    ["cfg-many-sequential-blocks.js", "error.todo-member-expression-chain-too-long.js"];
 
 pub fn is_known_pathological_fixture(path: &str) -> bool {
     KNOWN_PATHOLOGICAL_FIXTURES.iter().any(|name| path.ends_with(name))

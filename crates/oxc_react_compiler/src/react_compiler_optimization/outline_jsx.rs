@@ -21,13 +21,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::react_compiler_hir::Effect;
 use crate::react_compiler_hir::environment::Environment;
+use crate::react_compiler_hir::visitors;
 use crate::react_compiler_hir::{
     BasicBlock, BlockId, BlockKind, EvaluationOrder, FunctionId, HIR, HirFunction, IdentifierId,
     IdentifierName, Instruction, InstructionId, InstructionKind, InstructionValue, JsxAttribute,
     JsxTag, LValuePattern, NonLocalBinding, ObjectPattern, ObjectProperty, ObjectPropertyKey,
     ObjectPropertyOrSpread, ObjectPropertyType, ParamPattern, Pattern, Place, ReactFunctionType,
-    ReturnVariant, Terminal,
+    ReturnVariant, ScopeId, Terminal,
 };
+use crate::react_compiler_lowering::mark_instruction_ids;
 use crate::react_compiler_ssa::enter_ssa::placeholder_function;
 use crate::react_compiler_utils::FxIndexMap;
 use std::mem::replace;
@@ -70,6 +72,10 @@ fn outline_jsx_impl<'a>(
 ) {
     // Collect LoadGlobal instructions (tag -> instr)
     let mut globals: FxHashMap<IdentifierId, usize> = FxHashMap::default(); // id -> instr_idx
+    let mut old_instr_orders: Option<FxHashMap<InstructionId, EvaluationOrder>> = None;
+    let mut old_term_orders: Option<FxHashMap<BlockId, EvaluationOrder>> = None;
+    let mut new_load_iids: Vec<InstructionId> = Vec::new();
+    let mut any_rewritten = false;
 
     // Process each block
     let block_ids: Vec<BlockId> = func.body.blocks.keys().copied().collect();
@@ -173,17 +179,40 @@ fn outline_jsx_impl<'a>(
             outlined_fns,
         );
         if !rewrite_instr.is_empty() {
+            if old_instr_orders.is_none() {
+                let mut instr_orders = FxHashMap::default();
+                let mut term_orders = FxHashMap::default();
+                for (&bid, b) in &func.body.blocks {
+                    for &iid in &b.instructions {
+                        instr_orders.insert(iid, func.instructions[iid.index()].id);
+                    }
+                    term_orders.insert(bid, b.terminal.evaluation_order());
+                }
+                old_instr_orders = Some(instr_orders);
+                old_term_orders = Some(term_orders);
+            }
+            any_rewritten = true;
+            let instr_orders_map = old_instr_orders.as_mut().unwrap();
+
             let block = func.body.blocks.get_mut(block_id).unwrap();
             let old_instr_ids = block.instructions.iter().copied().collect::<Vec<_>>();
             let mut new_instr_ids = ArenaVec::new_in(&env.allocator);
             for &iid in &old_instr_ids {
                 let eval_order = func.instructions[iid.index()].id;
                 if let Some(replacement_instrs) = rewrite_instr.get(&eval_order) {
-                    // Add replacement instructions to the instruction table and reference them
-                    for new_instr in replacement_instrs {
+                    // Add replacement instructions to the instruction table and reference them.
+                    // The first replacement is the newly synthesized `LoadGlobal`; the last
+                    // replaces the original JSX instruction at `eval_order`.
+                    for (idx, new_instr) in replacement_instrs.iter().enumerate() {
                         let new_idx = func.instructions.len();
+                        let new_iid = InstructionId::from_usize(new_idx);
                         func.instructions.push(new_instr.clone_in(env.allocator));
-                        new_instr_ids.push(InstructionId::from_usize(new_idx));
+                        new_instr_ids.push(new_iid);
+                        if idx + 1 == replacement_instrs.len() {
+                            instr_orders_map.insert(new_iid, eval_order);
+                        } else {
+                            new_load_iids.push(new_iid);
+                        }
                     }
                 } else {
                     new_instr_ids.push(iid);
@@ -194,6 +223,170 @@ fn outline_jsx_impl<'a>(
 
             // Run dead code elimination after rewriting
             super::dead_code_elimination(func, env);
+        }
+    }
+
+    if any_rewritten {
+        renumber_and_remap_ranges(
+            func,
+            env,
+            old_instr_orders.as_ref().unwrap(),
+            old_term_orders.as_ref().unwrap(),
+            &new_load_iids,
+        );
+    }
+}
+
+fn renumber_and_remap_ranges(
+    func: &mut HirFunction<'_>,
+    env: &mut Environment<'_>,
+    old_instr_orders: &FxHashMap<InstructionId, EvaluationOrder>,
+    old_term_orders: &FxHashMap<BlockId, EvaluationOrder>,
+    new_load_iids: &[InstructionId],
+) {
+    let captured_ctx: FxHashSet<IdentifierId> = func.context.iter().map(|p| p.identifier).collect();
+    let new_load_id_set: FxHashSet<IdentifierId> =
+        new_load_iids.iter().map(|iid| func.instructions[iid.index()].lvalue.identifier).collect();
+
+    let mut owned_ids: FxHashSet<IdentifierId> = FxHashSet::default();
+    let mut referenced_scopes: FxHashSet<ScopeId> = FxHashSet::default();
+    let mut record_id = |id: IdentifierId, env: &Environment<'_>| {
+        if id != func.returns.identifier
+            && !captured_ctx.contains(&id)
+            && !new_load_id_set.contains(&id)
+            && owned_ids.insert(id)
+            && let Some(sid) = env.identifiers[id].scope
+        {
+            referenced_scopes.insert(sid);
+        }
+    };
+    for param in &func.params {
+        let place = match param {
+            ParamPattern::Place(p) => p,
+            ParamPattern::Spread(s) => &s.place,
+        };
+        record_id(place.identifier, env);
+    }
+    if let Some(sb) = &func.self_binding {
+        record_id(sb.identifier, env);
+    }
+    for block in func.body.blocks.values() {
+        for phi in &block.phis {
+            record_id(phi.place.identifier, env);
+            for op in phi.operands.values() {
+                record_id(op.identifier, env);
+            }
+        }
+        for &iid in &block.instructions {
+            let instr = &func.instructions[iid.index()];
+            for id in visitors::each_instruction_lvalue_ids(instr) {
+                record_id(id, env);
+            }
+            for id in visitors::each_instruction_operand_ids(instr, env) {
+                record_id(id, env);
+            }
+        }
+        for id in visitors::each_terminal_operand_ids(&block.terminal) {
+            record_id(id, env);
+        }
+    }
+
+    mark_instruction_ids(&mut func.body, &mut func.instructions);
+
+    let mut old_to_new: Vec<(EvaluationOrder, EvaluationOrder)> =
+        Vec::with_capacity(old_instr_orders.len() + old_term_orders.len());
+    for (&block_id, block) in &func.body.blocks {
+        for &iid in &block.instructions {
+            if let Some(&old_order) = old_instr_orders.get(&iid) {
+                old_to_new.push((old_order, func.instructions[iid.index()].id));
+            }
+        }
+        if let Some(&old_term) = old_term_orders.get(&block_id) {
+            old_to_new.push((old_term, block.terminal.evaluation_order()));
+        }
+    }
+    old_to_new.sort_unstable_by_key(|&(old, _)| old);
+
+    for sid in referenced_scopes {
+        let range = env.scopes[sid].range;
+        let (start, end) = remap_mutable_range(range.start, range.end, &old_to_new);
+        env.scopes[sid].range.start = start;
+        env.scopes[sid].range.end = end;
+    }
+
+    for id in owned_ids {
+        let ident_scope = env.identifiers[id].scope;
+        let range = env.identifiers[id].mutable_range;
+        if let Some(sid) = ident_scope
+            && range.id == env.scopes[sid].range.id
+        {
+            let scope_range = env.scopes[sid].range;
+            env.identifiers[id].mutable_range.start = scope_range.start;
+            env.identifiers[id].mutable_range.end = scope_range.end;
+        } else {
+            let (mut start, mut end) = remap_mutable_range(range.start, range.end, &old_to_new);
+            if let Some(sid) = ident_scope {
+                let scope_range = env.scopes[sid].range;
+                if scope_range.start != scope_range.end
+                    && start != EvaluationOrder::UNSET
+                    && end != EvaluationOrder::UNSET
+                {
+                    start = start.max(scope_range.start).min(scope_range.end);
+                    end = end.max(start).min(scope_range.end);
+                }
+            }
+            env.identifiers[id].mutable_range.start = start;
+            env.identifiers[id].mutable_range.end = end;
+        }
+    }
+
+    for &iid in new_load_iids {
+        let instr = &func.instructions[iid.index()];
+        let order = instr.id;
+        if order != EvaluationOrder::UNSET {
+            let lval_id = instr.lvalue.identifier;
+            let range = env.new_mutable_range(order, order + 1);
+            env.identifiers[lval_id].mutable_range = range;
+        }
+    }
+}
+
+fn remap_mutable_range(
+    start: EvaluationOrder,
+    end: EvaluationOrder,
+    old_to_new: &[(EvaluationOrder, EvaluationOrder)],
+) -> (EvaluationOrder, EvaluationOrder) {
+    if old_to_new.is_empty() {
+        return (start, end);
+    }
+    let past_end = old_to_new.last().unwrap().1 + 1;
+    match (start == EvaluationOrder::UNSET, end == EvaluationOrder::UNSET) {
+        (true, true) => (EvaluationOrder::UNSET, EvaluationOrder::UNSET),
+        (true, false) => {
+            let hi = old_to_new.partition_point(|&(old, _)| old < end);
+            let new_end =
+                if hi > 0 { old_to_new[hi - 1].1 + 1 } else { EvaluationOrder::from_usize(1) };
+            (EvaluationOrder::UNSET, new_end)
+        }
+        (false, true) => {
+            let lo = old_to_new.partition_point(|&(old, _)| old < start);
+            let new_start = if lo < old_to_new.len() { old_to_new[lo].1 } else { past_end };
+            (new_start, EvaluationOrder::UNSET)
+        }
+        (false, false) => {
+            if end <= start {
+                let lo = old_to_new.partition_point(|&(old, _)| old < start);
+                let p = if lo < old_to_new.len() { old_to_new[lo].1 } else { past_end };
+                return (p, p);
+            }
+            let lo = old_to_new.partition_point(|&(old, _)| old < start);
+            let hi = old_to_new.partition_point(|&(old, _)| old < end);
+            if lo < hi {
+                (old_to_new[lo].1, old_to_new[hi - 1].1 + 1)
+            } else {
+                let p = if lo < old_to_new.len() { old_to_new[lo].1 } else { past_end };
+                (p, p)
+            }
         }
     }
 }
@@ -352,12 +545,18 @@ fn emit_outlined_jsx<'a>(
     env.identifiers[load_id].name =
         Some(IdentifierName::Promoted(format_ident!(env.allocator, "#T{}", decl_id.index())));
 
-    let load_place =
-        Place { identifier: load_id, effect: Effect::Unknown, reactive: false, span: None };
+    let load_lvalue = Place {
+        identifier: load_id,
+        effect: Effect::ConditionallyMutate,
+        reactive: false,
+        span: None,
+    };
+    let load_tag_place =
+        Place { identifier: load_id, effect: Effect::Read, reactive: false, span: None };
 
     let load_jsx = Instruction {
         id: EvaluationOrder::UNSET,
-        lvalue: load_place,
+        lvalue: load_lvalue,
         value: InstructionValue::LoadGlobal {
             binding: NonLocalBinding::ModuleLocal { name: outlined_tag },
             span: None,
@@ -373,7 +572,7 @@ fn emit_outlined_jsx<'a>(
         id: EvaluationOrder::UNSET,
         lvalue: last_instr.lvalue,
         value: InstructionValue::JsxExpression {
-            tag: JsxTag::Place(load_place),
+            tag: JsxTag::Place(load_tag_place),
             props,
             children: None,
             span: None,
@@ -404,7 +603,7 @@ fn emit_outlined_fn<'a>(
     env.identifiers[props_obj_id].name =
         Some(IdentifierName::Promoted(format_ident!(env.allocator, "#t{}", decl_id.index())));
     let props_obj =
-        Place { identifier: props_obj_id, effect: Effect::Unknown, reactive: false, span: None };
+        Place { identifier: props_obj_id, effect: Effect::Capture, reactive: false, span: None };
 
     // Create destructure instruction
     let destructure_instr = emit_destructure_props(env, &props_obj, &old_to_new_props);
@@ -431,12 +630,13 @@ fn emit_outlined_fn<'a>(
     }
 
     // Return terminal uses the last instruction's lvalue
-    let last_lvalue = instr_table.last().unwrap().lvalue;
+    let mut last_lvalue = instr_table.last().unwrap().lvalue;
+    last_lvalue.effect = Effect::Freeze;
 
     // Create return place
     let returns_id = env.next_identifier_id();
     let returns_place =
-        Place { identifier: returns_id, effect: Effect::Unknown, reactive: false, span: None };
+        Place { identifier: returns_id, effect: Effect::Read, reactive: false, span: None };
 
     let block = BasicBlock {
         kind: BlockKind::Block,
@@ -456,7 +656,7 @@ fn emit_outlined_fn<'a>(
     let mut blocks = OrderedMap::default();
     blocks.insert(BlockId::ENTRY, block);
 
-    let outlined_fn = HirFunction {
+    let mut outlined_fn = HirFunction {
         body_span: None,
         id: None,
         id_span: None,
@@ -477,6 +677,7 @@ fn emit_outlined_fn<'a>(
         aliasing_effects: Some(ArenaVec::new_in(&env.allocator)),
         span: None,
     };
+    mark_instruction_ids(&mut outlined_fn.body, &mut outlined_fn.instructions);
 
     Some(outlined_fn)
 }
@@ -599,7 +800,7 @@ fn create_old_to_new_props_mapping<'a>(
         env.identifiers[new_id].name = Some(IdentifierName::Named(old_prop.new_name));
 
         let new_place =
-            Place { identifier: new_id, effect: Effect::Unknown, reactive: false, span: None };
+            Place { identifier: new_id, effect: Effect::Read, reactive: false, span: None };
 
         old_to_new.insert(
             old_prop.place.identifier,
@@ -622,16 +823,24 @@ fn emit_destructure_props<'a>(
 ) -> Instruction<'a> {
     let mut properties = ArenaVec::new_in(&env.allocator);
     for prop in old_to_new_props.values() {
+        let mut pat_place = prop.place;
+        pat_place.effect = Effect::ConditionallyMutate;
         properties.push(ObjectPropertyOrSpread::Property(ObjectProperty {
             key: ObjectPropertyKey::String { name: prop.new_name, span: None },
             property_type: ObjectPropertyType::Property,
-            place: prop.place,
+            place: pat_place,
         }));
     }
 
     let lvalue_id = env.next_identifier_id();
-    let lvalue =
-        Place { identifier: lvalue_id, effect: Effect::Unknown, reactive: false, span: None };
+    let lvalue = Place {
+        identifier: lvalue_id,
+        effect: Effect::ConditionallyMutate,
+        reactive: false,
+        span: None,
+    };
+    let mut value = *props_obj;
+    value.effect = Effect::Read;
 
     Instruction {
         id: EvaluationOrder::UNSET,
@@ -641,7 +850,7 @@ fn emit_destructure_props<'a>(
                 pattern: Pattern::Object(ObjectPattern { properties, span: None }),
                 kind: InstructionKind::Let,
             },
-            value: *props_obj,
+            value,
             span: None,
         },
         span: None,
