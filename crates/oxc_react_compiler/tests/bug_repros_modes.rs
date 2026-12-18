@@ -387,7 +387,6 @@ function Component(props) {
 // `gating` and compiled functions preserve `<T>` generic type parameters
 // =============================================================================
 #[test]
-#[should_panic(expected = "gating generic: newly unresolved type refs [\"T\"]")]
 fn gating_and_compiled_fn_preserve_generic_type_params() {
     let tsx = SourceType::tsx().with_module(true);
 

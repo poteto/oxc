@@ -6,7 +6,7 @@ import { c as _c } from "react/compiler-runtime";
 // HIR Pattern: ID_NUMBERING_DIFF (14 files, 4%)
 // Identifier IDs diverge (after normalization), with instruction kind changes
 // Root cause: async function + try/catch + setTimeout scoping
-export default function withRetries() {
+export default function withRetries<T,>() {
 	const $ = _c(1);
 	let t0;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {

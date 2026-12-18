@@ -2450,28 +2450,45 @@ fn ox_build_function<'a>(
     )
 }
 
+/// Clone generic `type_parameters` from a function or arrow expression.
+fn ox_clone_expr_type_parameters<'a>(
+    ast: &AstBuilder<'a>,
+    expr: &Expression<'a>,
+) -> Option<ArenaBox<'a, TSTypeParameterDeclaration<'a>>> {
+    match expr {
+        Expression::FunctionExpression(f) => {
+            f.type_parameters.clone_in_with_semantic_ids(ast.allocator())
+        }
+        Expression::ArrowFunctionExpression(a) => {
+            a.type_parameters.clone_in_with_semantic_ids(ast.allocator())
+        }
+        _ => None,
+    }
+}
+
 /// Build the compiled replacement as an `Expression`, matching the original node
 /// kind (arrow vs function expression). Mirrors `build_compiled_expression_matching_kind`.
 fn ox_build_compiled_expression<'a>(
     ast: &AstBuilder<'a>,
     codegen: CodegenFunction<'a>,
     original_kind: OriginalFnKind,
+    type_parameters: Option<ArenaBox<'a, TSTypeParameterDeclaration<'a>>>,
 ) -> Expression<'a> {
     match original_kind {
         OriginalFnKind::ArrowFunctionExpression => Expression::new_arrow_function_expression(
             codegen.span.unwrap_or_default(),
             codegen.is_async,
-            None,
+            type_parameters,
             codegen.params,
             None,
             ArrowFunctionBody::FunctionBody(codegen.body),
             ast,
         ),
-        _ => Expression::FunctionExpression(ox_build_function(
-            ast,
-            codegen,
-            FunctionType::FunctionExpression,
-        )),
+        _ => {
+            let mut func = ox_build_function(ast, codegen, FunctionType::FunctionExpression);
+            func.type_parameters = type_parameters;
+            Expression::FunctionExpression(func)
+        }
     }
 }
 
@@ -2486,13 +2503,17 @@ fn ox_replace_function<'a>(
     // When the compiled function does not initialize a memo cache, the body is
     // left essentially intact, so the original TS signature (type parameters,
     // `this` parameter, return type, and per-parameter type annotations) is
-    // preserved. Functions that memoize drop these types, mirroring Babel.
+    // preserved. Functions that memoize drop parameter/return/`this` types,
+    // mirroring Babel.
+    //
+    // Unlike the TS implementation, always preserve `type_parameters` (`<T>`):
+    // codegen retains TypeScript casts/instantiations inside the body (`as T`,
+    // `satisfies T`), so dropping `<T>` would leave unresolved type references.
     let keep_types = codegen.memo_slots_used == 0;
     let mut params = codegen.params;
     if keep_types {
         copy_param_ts_metadata(ast.allocator(), &mut params, &func.params);
     } else {
-        func.type_parameters = None;
         func.return_type = None;
         func.this_param = None;
     }
@@ -2516,12 +2537,13 @@ fn ox_replace_arrow<'a>(
     arrow: &mut ArrowFunctionExpression<'a>,
     codegen: CodegenFunction<'a>,
 ) {
+    // Unlike the TS implementation, preserve `type_parameters` (`<T>`) when
+    // memoizing so TypeScript expressions in the body referencing `T` remain bound.
     let keep_types = codegen.memo_slots_used == 0;
     let mut params = codegen.params;
     if keep_types {
         copy_param_ts_metadata(ast.allocator(), &mut params, &arrow.params);
     } else {
-        arrow.type_parameters = None;
         arrow.return_type = None;
     }
     arrow.params = params;
@@ -2725,7 +2747,7 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for OxcVisitor<'a, '_> {
                         func.generator,
                         func.r#async,
                         false,
-                        None,
+                        func.type_parameters.clone_in_with_semantic_ids(ast.allocator()),
                         None,
                         func.params.clone_in_with_semantic_ids(ast.allocator()),
                         None,
@@ -2921,7 +2943,9 @@ fn ox_apply_gated_conditional<'a>(
         None => return,
     };
 
-    let compiled_expr = ox_build_compiled_expression(ast, codegen_fn, original_kind);
+    let type_parameters = ox_clone_expr_type_parameters(ast, &original_expr);
+    let compiled_expr =
+        ox_build_compiled_expression(ast, codegen_fn, original_kind, type_parameters);
 
     if referenced_before_declaration {
         ox_apply_hoisted_gating(

@@ -5,78 +5,15 @@
 //! surfacing any new/unexpected panic, re-parse error, semantic error, or
 //! unresolved reference. Remove entries as the underlying compiler bugs are fixed.
 
-use rustc_hash::FxHashSet;
-
 use crate::oracle::{FailureSignature, OracleKind};
 use crate::profiles::FuzzProfile;
 
 /// Match a [`FailureSignature`] against the bounded list of known `HEAD` bugs.
 ///
-/// `declared_fn_type_params` contains the TypeScript generic type parameter names
-/// declared on functions/arrows in the input source so Bug 11 only matches genuine
-/// leaked generic type parameters.
-///
 /// Returns `Some(bug_id)` if the signature matches a documented known issue, or
 /// `None` if it is a new/unexpected failure.
-#[expect(clippy::implicit_hasher)]
-pub fn match_known_issue(
-    sig: &FailureSignature,
-    declared_fn_type_params: &FxHashSet<String>,
-) -> Option<&'static str> {
+pub fn match_known_issue(sig: &FailureSignature) -> Option<&'static str> {
     match (sig.profile, sig.oracle_kind) {
-        // Bug 7: `optimize_for_ssr` rewrites `const [val, setVal] = useState(init)`
-        // into `const val = init` without checking live uses of `setVal`/`dispatch`.
-        // (`optimize_for_ssr.rs:48-64, 180-198`)
-        (FuzzProfile::Ssr, OracleKind::NewlyUnresolvedReference)
-            if sig.message.strip_prefix("unresolved identifier(s): ").is_some_and(|names| {
-                !names.is_empty() && names.split(", ").all(is_state_setter_name)
-            }) =>
-        {
-            Some("KNOWN-BUG-7-ssr-dropped-state-setter")
-        }
-
-        // Bug 9: `enable_emit_hook_guards` wraps hook calls in a synchronous IIFE
-        // even when a hook argument contains `await` inside an `async` component.
-        // (`codegen_reactive_function.rs:3715-3748`)
-        (FuzzProfile::HookGuards, OracleKind::ReparseError)
-            if sig.message.contains("`await` is only allowed within async functions") =>
-        {
-            Some("KNOWN-BUG-9-hook-guards-await-in-sync-iife")
-        }
-
-        // Bug 10: `gating` rewrites `FunctionDeclaration` into `const Name = ...`,
-        // colliding with TS overload signatures, merged namespaces, or sloppy-mode
-        // duplicate function declarations.
-        // (`program.rs:2484-2506, 2567-2630`)
-        (FuzzProfile::Gating, OracleKind::SemanticError)
-            if sig.message.contains("has already been declared") =>
-        {
-            Some("KNOWN-BUG-10-gating-duplicate-const-decl")
-        }
-
-        // Bug 11: `gating` fallback clone (`OxcVisitMode::FindOriginalFn`) hardcodes
-        // `type_parameters: None` while cloning `params` referencing `<T>`.
-        // (`program.rs:2673-2686`)
-        (FuzzProfile::Gating, OracleKind::NewlyUnresolvedTypeReference)
-            if sig.message.strip_prefix("unresolved type ref(s): ").is_some_and(|names| {
-                !names.is_empty()
-                    && names.split(", ").all(|name| declared_fn_type_params.contains(name))
-            }) =>
-        {
-            Some("KNOWN-BUG-11-gating-dropped-generic-type-params")
-        }
-
-        // The compiled function also drops its own `<T>` declaration while a type argument
-        // or assertion in its body still names `T` (`ts-instantiation-default-param.tsx`).
-        (_, OracleKind::NewlyUnresolvedTypeReference)
-            if sig.message.strip_prefix("unresolved type ref(s): ").is_some_and(|names| {
-                !names.is_empty()
-                    && names.split(", ").all(|name| declared_fn_type_params.contains(name))
-            }) =>
-        {
-            Some("KNOWN-compiled-fn-dropped-generic-type-params")
-        }
-
         // === Known HEAD IR invariant violations (cataloged in `tests/snapshot.rs`    ===
         // === plus two additional HEAD bugs surfaced by PBT / experimental sweeps)    ===
         //
@@ -107,17 +44,6 @@ pub fn match_known_issue(
             Some("KNOWN-IR-SSA-undef-local-or-context-ref")
         }
 
-        // D2 / Bug 7: `optimize_for_ssr` deletes `useState`/`useReducer` setter/dispatch
-        // definitions while leaving live direct uses (`B4a`) or closure captures (`B4d`).
-        (FuzzProfile::Ssr, OracleKind::IrVerification)
-            if matches!(
-                sig.message.as_str(),
-                "13_optimize_for_ssr:B4a (outer)" | "13_optimize_for_ssr:B4d (outer)"
-            ) =>
-        {
-            Some("KNOWN-IR-ssr-dangling-setter-or-dispatch")
-        }
-
         // `infer_mutation_aliasing_ranges` propagates `mutable_range.end` onto aliased
         // identifiers without initializing `mutable_range.start` when the identifier is not
         // later visited as an operand of an instruction with `effects.is_some()` (or is a
@@ -138,13 +64,6 @@ pub fn match_known_issue(
 
         _ => None,
     }
-}
-
-/// `setFoo`, `dispatch`, or `fooDispatch`: names bound to a `useState`/`useReducer` updater.
-fn is_state_setter_name(name: &str) -> bool {
-    name.strip_prefix("set").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
-        || name == "dispatch"
-        || name.ends_with("Dispatch")
 }
 
 /// Fixtures skipped by default in fast smoke/mutation sweeps because they are

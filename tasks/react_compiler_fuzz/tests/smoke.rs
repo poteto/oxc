@@ -19,7 +19,6 @@ use oxc_span::SourceType;
 use oxc_tasks_common::project_root;
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
-use rustc_hash::FxHashSet;
 
 use oxc_react_compiler_fuzz::generator::{
     GeneratorConfig, GeneratorMode, GeneratorTemplate, ReactGenerator,
@@ -662,24 +661,23 @@ export function SsrSetter(props: any) {
             ssr_setter_res.failures
         );
 
-        // Genuine leaked generic `<T>` parameter under Gating still matches KNOWN-BUG-11.
-        let bug11_repro = r"
+        // Generic `<T>` under Gating and normal compile (formerly Bug 11) now compiles cleanly.
+        let generic_gated_repro = r"
 export function GenericGated<T>({ item }: { item: T }) {
-  return <div>{String(item)}</div>;
+  return <div>{String(item as T)}</div>;
 }
 ";
-        let bug11_res = runner.check(bug11_repro, st, FuzzProfile::Gating, "gating_bug11", None);
-        assert!(
-            bug11_res.failures.iter().any(|f| {
-                f.signature.oracle_kind == OracleKind::NewlyUnresolvedTypeReference
-                    && f.signature.message == "unresolved type ref(s): T"
-                    && f.known_issue == Some("KNOWN-BUG-11-gating-dropped-generic-type-params")
-            }),
-            "expected leaked generic <T> under Gating to match KNOWN-BUG-11, got: {:?}",
-            bug11_res.failures
-        );
+        for profile in [FuzzProfile::Default, FuzzProfile::Gating] {
+            let generic_res = runner.check(generic_gated_repro, st, profile, "generic_fixed", None);
+            assert!(generic_res.rewritten);
+            assert!(
+                generic_res.failures.is_empty(),
+                "expected generic <T> under {profile:?} to compile cleanly, got: {:?}",
+                generic_res.failures
+            );
+        }
 
-        // Unrelated unresolved value ref under Gating is unexpected (not masked by KNOWN-BUG-11).
+        // Unrelated unresolved value ref under Gating is unexpected.
         let gating_val_res =
             runner.check(try_catch_bug, st, FuzzProfile::Gating, "gating_unrelated_val", None);
         assert!(
@@ -692,30 +690,13 @@ export function GenericGated<T>({ item }: { item: T }) {
             gating_val_res.failures
         );
 
-        // Unrelated unresolved type ref under Gating (not a declared function type parameter)
-        // must NOT match KNOWN-BUG-11.
-        let declared_t: FxHashSet<String> = std::iter::once("T".to_owned()).collect();
-        let unrelated_type_sig = FailureSignature {
-            profile: FuzzProfile::Gating,
-            oracle_kind: OracleKind::NewlyUnresolvedTypeReference,
-            message: "unresolved type ref(s): MissingLocalType".to_owned(),
-        };
-        assert_eq!(match_known_issue(&unrelated_type_sig, &declared_t), None);
-        let mixed_type_sig = FailureSignature {
-            profile: FuzzProfile::Gating,
-            oracle_kind: OracleKind::NewlyUnresolvedTypeReference,
-            message: "unresolved type ref(s): MissingLocalType, T".to_owned(),
-        };
-        assert_eq!(match_known_issue(&mixed_type_sig, &declared_t), None);
-        let valid_t_sig = FailureSignature {
+        // No NewlyUnresolvedTypeReference signature is allowlisted anymore.
+        let type_sig = FailureSignature {
             profile: FuzzProfile::Gating,
             oracle_kind: OracleKind::NewlyUnresolvedTypeReference,
             message: "unresolved type ref(s): T".to_owned(),
         };
-        assert_eq!(
-            match_known_issue(&valid_t_sig, &declared_t),
-            Some("KNOWN-BUG-11-gating-dropped-generic-type-params")
-        );
+        assert_eq!(match_known_issue(&type_sig), None);
     });
 }
 

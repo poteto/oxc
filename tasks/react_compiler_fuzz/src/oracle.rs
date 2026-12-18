@@ -24,8 +24,8 @@ use std::sync::{Arc, Once};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, Class, Declaration, Function, Program,
-    TSEnumDeclaration, TSInterfaceDeclaration, TSTypeAliasDeclaration, VariableDeclaration,
+    BindingPattern, Class, Declaration, Function, Program, TSEnumDeclaration,
+    TSInterfaceDeclaration, TSTypeAliasDeclaration, VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_codegen::Codegen;
@@ -282,9 +282,7 @@ impl OracleRunner {
             .build(&program);
         let orig_semantic_clean = syntax_valid && orig_sem_ret.diagnostics.is_empty();
         let orig_unresolved = collect_unresolved_refs(&orig_sem_ret.semantic);
-        let source_ts_ctx = collect_source_ts_context(&program);
-        let ambient_declares = &source_ts_ctx.ambient_declares;
-        let fn_type_params = &source_ts_ctx.fn_type_params;
+        let ambient_declares = collect_ambient_declares(&program);
 
         let mut failures = Vec::new();
 
@@ -311,7 +309,6 @@ impl OracleRunner {
                             seed,
                             source,
                             None,
-                            fn_type_params,
                         ));
                     }
                 }
@@ -325,7 +322,6 @@ impl OracleRunner {
                         seed,
                         source,
                         None,
-                        fn_type_params,
                     ));
                 }
             }
@@ -360,7 +356,6 @@ impl OracleRunner {
                             seed,
                             source,
                             None,
-                            fn_type_params,
                         ));
                     }
                 }
@@ -409,7 +404,6 @@ impl OracleRunner {
                     seed,
                     source,
                     None,
-                    fn_type_params,
                 ));
                 return OracleRunOutcome {
                     syntax_valid,
@@ -436,7 +430,6 @@ impl OracleRunner {
                 seed,
                 source,
                 None,
-                fn_type_params,
             ));
             return OracleRunOutcome {
                 syntax_valid,
@@ -467,7 +460,6 @@ impl OracleRunner {
                     seed,
                     source,
                     None,
-                    fn_type_params,
                 ));
             }
         }
@@ -505,7 +497,6 @@ impl OracleRunner {
                             seed,
                             source,
                             Some(compiled_code.clone()),
-                            fn_type_params,
                         ));
                     } else {
                         baselined_codegen_fps += 1;
@@ -524,7 +515,7 @@ impl OracleRunner {
                 let new_val_refs = diff_unresolved(
                     &compiled_unresolved.value_refs,
                     &orig_unresolved.value_refs,
-                    ambient_declares,
+                    &ambient_declares,
                     global_gating,
                     allow_require,
                 );
@@ -539,14 +530,13 @@ impl OracleRunner {
                         seed,
                         source,
                         Some(compiled_code.clone()),
-                        fn_type_params,
                     ));
                 }
 
                 let new_type_refs = diff_unresolved(
                     &compiled_unresolved.type_refs,
                     &orig_unresolved.type_refs,
-                    ambient_declares,
+                    &ambient_declares,
                     global_gating,
                     false,
                 );
@@ -561,7 +551,6 @@ impl OracleRunner {
                         seed,
                         source,
                         Some(compiled_code),
-                        fn_type_params,
                     ));
                 }
             } else {
@@ -583,7 +572,6 @@ impl OracleRunner {
                         seed,
                         source,
                         Some(compiled_code),
-                        fn_type_params,
                     ));
                 } else {
                     baselined_codegen_fps += 1;
@@ -613,10 +601,9 @@ fn make_failure(
     seed: Option<u64>,
     source: &str,
     compiled: Option<String>,
-    declared_fn_type_params: &FxHashSet<String>,
 ) -> OracleFailure {
     let signature = FailureSignature { profile, oracle_kind, message };
-    let known_issue = match_known_issue(&signature, declared_fn_type_params);
+    let known_issue = match_known_issue(&signature);
     OracleFailure {
         signature,
         label: label.to_owned(),
@@ -701,26 +688,18 @@ fn collect_unresolved_refs(semantic: &Semantic<'_>) -> UnresolvedRefSet {
     out
 }
 
-#[derive(Default)]
-struct SourceTsContext {
-    ambient_declares: FxHashSet<String>,
-    fn_type_params: FxHashSet<String>,
-}
-
-/// Collect ambient TypeScript `declare` names (so TS ambient erasure never
-/// causes false-positive newly-unresolved findings) and generic type parameter
-/// names declared on functions/arrows (so known-issue matching for gating Bug 11
-/// only matches genuine leaked function type parameters).
-fn collect_source_ts_context(program: &Program<'_>) -> SourceTsContext {
-    struct SourceTsContextCollector {
-        ctx: SourceTsContext,
+/// Collect ambient TypeScript `declare` names so TS ambient erasure never
+/// causes false-positive newly-unresolved findings.
+fn collect_ambient_declares(program: &Program<'_>) -> FxHashSet<String> {
+    struct AmbientDeclareCollector {
+        names: FxHashSet<String>,
     }
 
-    impl<'a> Visit<'a> for SourceTsContextCollector {
+    impl<'a> Visit<'a> for AmbientDeclareCollector {
         fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
             if decl.declare {
                 for item in &decl.declarations {
-                    collect_binding_names(&item.id, &mut self.ctx.ambient_declares);
+                    collect_binding_names(&item.id, &mut self.names);
                 }
             }
             walk::walk_variable_declaration(self, decl);
@@ -730,51 +709,37 @@ fn collect_source_ts_context(program: &Program<'_>) -> SourceTsContext {
             if func.declare
                 && let Some(id) = &func.id
             {
-                self.ctx.ambient_declares.insert(id.name.as_str().to_owned());
-            }
-            if let Some(params) = &func.type_parameters {
-                for param in &params.params {
-                    self.ctx.fn_type_params.insert(param.name.name.as_str().to_owned());
-                }
+                self.names.insert(id.name.as_str().to_owned());
             }
             walk::walk_function(self, func, flags);
-        }
-
-        fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
-            if let Some(params) = &arrow.type_parameters {
-                for param in &params.params {
-                    self.ctx.fn_type_params.insert(param.name.name.as_str().to_owned());
-                }
-            }
-            walk::walk_arrow_function_expression(self, arrow);
         }
 
         fn visit_class(&mut self, class: &Class<'a>) {
             if class.declare
                 && let Some(id) = &class.id
             {
-                self.ctx.ambient_declares.insert(id.name.as_str().to_owned());
+                self.names.insert(id.name.as_str().to_owned());
             }
             walk::walk_class(self, class);
         }
 
         fn visit_ts_type_alias_declaration(&mut self, decl: &TSTypeAliasDeclaration<'a>) {
             if decl.declare {
-                self.ctx.ambient_declares.insert(decl.id.name.as_str().to_owned());
+                self.names.insert(decl.id.name.as_str().to_owned());
             }
             walk::walk_ts_type_alias_declaration(self, decl);
         }
 
         fn visit_ts_interface_declaration(&mut self, decl: &TSInterfaceDeclaration<'a>) {
             if decl.declare {
-                self.ctx.ambient_declares.insert(decl.id.name.as_str().to_owned());
+                self.names.insert(decl.id.name.as_str().to_owned());
             }
             walk::walk_ts_interface_declaration(self, decl);
         }
 
         fn visit_ts_enum_declaration(&mut self, decl: &TSEnumDeclaration<'a>) {
             if decl.declare {
-                self.ctx.ambient_declares.insert(decl.id.name.as_str().to_owned());
+                self.names.insert(decl.id.name.as_str().to_owned());
             }
             walk::walk_ts_enum_declaration(self, decl);
         }
@@ -784,9 +749,9 @@ fn collect_source_ts_context(program: &Program<'_>) -> SourceTsContext {
         }
     }
 
-    let mut collector = SourceTsContextCollector { ctx: SourceTsContext::default() };
+    let mut collector = AmbientDeclareCollector { names: FxHashSet::default() };
     collector.visit_program(program);
-    collector.ctx
+    collector.names
 }
 
 fn collect_binding_names(pattern: &BindingPattern<'_>, out: &mut FxHashSet<String>) {
