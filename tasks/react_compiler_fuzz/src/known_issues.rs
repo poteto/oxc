@@ -24,18 +24,6 @@ pub fn match_known_issue(
     declared_fn_type_params: &FxHashSet<String>,
 ) -> Option<&'static str> {
     match (sig.profile, sig.oracle_kind) {
-        // Bug 6: `align_object_method_scopes` unconditionally `.expect()`s a
-        // non-null scope in SSR mode where `infer_reactive_scope_variables` is skipped.
-        // (`align_object_method_scopes.rs:53-58`, `pipeline.rs:282-309`)
-        (FuzzProfile::Ssr, OracleKind::Panic)
-            if sig.message.contains("align_object_method_scopes")
-                || sig.message.contains(
-                    "Expected all ObjectExpressions and ObjectMethods to have non-null scope",
-                ) =>
-        {
-            Some("KNOWN-BUG-6-ssr-align-object-method-scopes-panic")
-        }
-
         // Bug 7: `optimize_for_ssr` rewrites `const [val, setVal] = useState(init)`
         // into `const val = init` without checking live uses of `setVal`/`dispatch`.
         // (`optimize_for_ssr.rs:48-64, 180-198`)

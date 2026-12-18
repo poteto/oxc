@@ -199,9 +199,6 @@ fn gating_options() -> PluginOptions {
 // SSR compiling component with object method `{ m() { return 1; } }`
 // =============================================================================
 #[test]
-#[should_panic(
-    expected = "Expected all ObjectExpressions and ObjectMethods to have non-null scope"
-)]
 fn ssr_object_method_does_not_panic() {
     let source = r"
 function Component() {

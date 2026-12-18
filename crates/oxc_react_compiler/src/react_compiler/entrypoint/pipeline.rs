@@ -469,8 +469,13 @@ pub fn compile_fn<'a, const EMIT: bool>(
     align_method_call_scopes(&mut hir, &mut env);
     verify_hir_pass!(verify_guard, &hir, &env, "25_align_method_call_scopes", hir_stage, dom: false, nest: false, inner: true);
 
-    align_object_method_scopes(&mut hir, &mut env);
-    verify_hir_pass!(verify_guard, &hir, &env, "26_align_object_method_scopes", hir_stage, dom: false, nest: false, inner: true);
+    // Unlike the TS implementation, skip `align_object_method_scopes` when
+    // memoization is disabled (SSR mode): `infer_reactive_scope_variables` is
+    // skipped above, so object expressions and object methods have no scopes.
+    if env.enable_memoization() {
+        align_object_method_scopes(&mut hir, &mut env);
+        verify_hir_pass!(verify_guard, &hir, &env, "26_align_object_method_scopes", hir_stage, dom: false, nest: false, inner: true);
+    }
 
     prune_unused_labels_hir(&mut hir);
     verify_hir_pass!(verify_guard, &hir, &env, "27_prune_unused_labels_hir", hir_stage, dom: true, nest: false, inner: true);

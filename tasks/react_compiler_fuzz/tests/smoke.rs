@@ -450,6 +450,24 @@ impl IrVerifierHook for MockIrVerifier {
     }
 }
 
+struct PanickingIrVerifier;
+
+impl IrVerifierHook for PanickingIrVerifier {
+    fn name(&self) -> &'static str {
+        "panicking_mock_verifier"
+    }
+
+    fn verify_ir<'a>(
+        &self,
+        _program: &Program<'a>,
+        _semantic: &Semantic<'_>,
+        _allocator: &'a Allocator,
+        _options: &PluginOptions,
+    ) -> Result<(), Vec<IrVerificationFailure>> {
+        panic!("simulated verifier panic for oracle test");
+    }
+}
+
 #[test]
 fn oracles_zero_fp_and_true_positive_self_tests() {
     with_large_stack(|| {
@@ -487,20 +505,33 @@ export function GlobalsOk({ x = 1 }: any) {
             g_res.failures
         );
 
-        // 3. True-positive panic catching + bucketing (known Bug 6 in SSR mode).
-        let ssr_panic = r"
+        // 3. SSR object method regression (formerly Bug 6) compiles cleanly, and panic
+        //    catching + bucketing works via `catch_unwind`.
+        let ssr_method = r"
 export function SsrMethod() {
   const o = { m() { return 1; } };
   return <div>{o.m()}</div>;
 }
 ";
-        let panic_res = runner.check(ssr_panic, st, FuzzProfile::Ssr, "ssr_bug6", None);
+        let ssr_method_res = runner.check(ssr_method, st, FuzzProfile::Ssr, "ssr_method", None);
+        assert!(ssr_method_res.rewritten);
+        assert!(
+            ssr_method_res.failures.is_empty(),
+            "expected SSR object method to compile cleanly, got: {:?}",
+            ssr_method_res.failures
+        );
+
+        let panic_runner = OracleRunner::new(
+            OracleConfig::default().with_ir_verifier(Arc::new(PanickingIrVerifier)),
+        );
+        let panic_res = panic_runner.check(synth_globals, st, FuzzProfile::Default, "panic", None);
         assert!(
             panic_res.failures.iter().any(|f| {
                 f.signature.oracle_kind == OracleKind::Panic
-                    && f.known_issue == Some("KNOWN-BUG-6-ssr-align-object-method-scopes-panic")
+                    && f.signature.message.contains("simulated verifier panic for oracle test")
+                    && f.known_issue.is_none()
             }),
-            "expected caught SSR panic bucketed as KNOWN-BUG-6, got: {:?}",
+            "expected caught panic bucketed as unexpected, got: {:?}",
             panic_res.failures
         );
 
