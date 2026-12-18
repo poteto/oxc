@@ -297,7 +297,6 @@ function Component({ Observer }) {
 
 #[cfg(feature = "verify_ir")]
 #[test]
-#[should_panic(expected = "expected zero IR violations on labeled block before phi join")]
 fn prune_unused_labels_hir_stale_phi() {
     use oxc_react_compiler::{VerifyOptions, compile_and_verify};
 

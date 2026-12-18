@@ -73,7 +73,9 @@ pub fn prune_unused_labels_hir(func: &mut HirFunction) {
         rewrites.insert(*fallthrough_id, label_id);
     }
 
-    // Phase 3: Rewrite predecessor sets
+    // Phase 3: Rewrite predecessor sets and phi operand predecessor keys.
+    // Unlike the TS implementation, also rewrite `phi.operands` keys so
+    // downstream join blocks do not retain stale references to removed blocks.
     for block in func.body.blocks.values_mut() {
         let preds_to_rewrite: Vec<(BlockId, BlockId)> = block
             .preds
@@ -83,6 +85,18 @@ pub fn prune_unused_labels_hir(func: &mut HirFunction) {
         for (old, new) in preds_to_rewrite {
             block.preds.shift_remove(&old);
             block.preds.insert(new);
+        }
+        for phi in &mut block.phis {
+            let operands_to_rewrite: Vec<(BlockId, BlockId)> = phi
+                .operands
+                .keys()
+                .filter_map(|pred| rewrites.get(pred).map(|rewritten| (*pred, *rewritten)))
+                .collect();
+            for (old, new) in operands_to_rewrite {
+                if let Some(operand) = phi.operands.shift_remove(&old) {
+                    phi.operands.insert(new, operand);
+                }
+            }
         }
     }
 }

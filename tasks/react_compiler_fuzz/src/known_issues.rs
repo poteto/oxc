@@ -175,17 +175,6 @@ pub fn match_known_issue(
             Some("KNOWN-IR-outline-jsx-unnumbered-nodes")
         }
 
-        // `prune_unused_labels_hir` removes unused labeled blocks without rewriting
-        // predecessor block keys in downstream phi operands (`B3a`, `B3b`).
-        (_, OracleKind::IrVerification)
-            if matches!(
-                sig.message.as_str(),
-                "27_prune_unused_labels_hir:B3a (outer)" | "27_prune_unused_labels_hir:B3b (outer)"
-            ) =>
-        {
-            Some("KNOWN-IR-prune-unused-labels-hir-stale-phi")
-        }
-
         // Experimental `enable_forest` leaves a referenced non-empty scope without a
         // `Scope`/`PrunedScope` terminal on non-final switch defaults (`D4d`).
         (FuzzProfile::Experimental, OracleKind::IrVerification)

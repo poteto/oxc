@@ -509,46 +509,193 @@ function Component({ items, prefix, onSelect }) {
     }
 
     #[test]
-    fn detects_c1_prune_unused_labels_hir_stale_phi_operands() {
-        let source = "\
-function Component({ cond, a, b }) {
-  let x = 0;
-  if (cond) {
-    lbl: {
-      x = a;
-    }
-  } else {
-    x = b;
-  }
-  return <div>{x}</div>;
-}
-";
+    fn verify_hir_detects_stale_phi_operand_keys() {
+        use crate::react_compiler_hir::{GotoVariant, Phi, ReturnVariant};
+        use crate::react_compiler_utils::ordered_map::ArenaOrderedMap;
+
         let allocator = Allocator::default();
-        let program = Source::from_str(source, SourceType::tsx(), &allocator).parse().program;
-        let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
-        let (_result, violations) = compile_and_verify(
-            &program,
-            &semantic,
-            &allocator,
-            PluginOptions::default(),
-            VerifyOptions::selective(),
+        let alloc = &allocator;
+        let mut env = Environment::with_config(alloc, EnvironmentConfig::default());
+
+        let bb0 = env.next_block_id();
+        let bb1 = env.next_block_id();
+        let bb2 = env.next_block_id();
+        let bb3 = env.next_block_id();
+        let stale_bb = BlockId::from_usize(99);
+
+        let cond_id = env.next_identifier_id();
+        let x1_id = env.next_identifier_id();
+        let x2_id = env.next_identifier_id();
+        let phi_id = env.next_identifier_id();
+        let ret_id = env.next_identifier_id();
+        let shared_decl = env.identifiers[x1_id].declaration_id;
+        env.identifiers[x2_id].declaration_id = shared_decl;
+        env.identifiers[phi_id].declaration_id = shared_decl;
+
+        let place =
+            |id| Place { identifier: id, effect: Effect::Read, reactive: false, span: None };
+
+        let instructions = ArenaVec::from_iter_in(
+            [
+                Instruction {
+                    id: EvaluationOrder::from_usize(1),
+                    lvalue: place(cond_id),
+                    value: InstructionValue::Primitive {
+                        value: PrimitiveValue::Boolean(true),
+                        span: None,
+                    },
+                    span: None,
+                    effects: None,
+                },
+                Instruction {
+                    id: EvaluationOrder::from_usize(3),
+                    lvalue: place(x1_id),
+                    value: InstructionValue::Primitive {
+                        value: PrimitiveValue::Boolean(true),
+                        span: None,
+                    },
+                    span: None,
+                    effects: None,
+                },
+                Instruction {
+                    id: EvaluationOrder::from_usize(5),
+                    lvalue: place(x2_id),
+                    value: InstructionValue::Primitive {
+                        value: PrimitiveValue::Boolean(false),
+                        span: None,
+                    },
+                    span: None,
+                    effects: None,
+                },
+            ],
+            &alloc,
         );
-        assert!(
-            violations.iter().any(|v| {
-                v.pass == "27_prune_unused_labels_hir"
-                    && v.scope == VerifyFunctionScope::Outer
-                    && v.invariant == "B3a"
-            }),
-            "expected B3a violation at 27_prune_unused_labels_hir, got: {violations:#?}"
+
+        let mut preds_bb1 = ArenaOrderedSet::new_in(alloc);
+        preds_bb1.insert(bb0);
+        let mut preds_bb2 = ArenaOrderedSet::new_in(alloc);
+        preds_bb2.insert(bb0);
+        let mut preds_bb3 = ArenaOrderedSet::new_in(alloc);
+        preds_bb3.insert(bb1);
+        preds_bb3.insert(bb2);
+
+        // Deliberately key the phi operand on `stale_bb` instead of `bb1` to trigger B3a and B3b.
+        let mut phi_operands = ArenaOrderedMap::new_in(alloc);
+        phi_operands.insert(stale_bb, place(x1_id));
+        phi_operands.insert(bb2, place(x2_id));
+        let phi = Phi { place: place(phi_id), operands: phi_operands };
+
+        let mut blocks = OrderedMap::default();
+        blocks.insert(
+            bb0,
+            BasicBlock {
+                kind: BlockKind::Block,
+                id: bb0,
+                instructions: ArenaVec::from_iter_in([InstructionId::from_usize(0)], &alloc),
+                terminal: Terminal::If {
+                    test: place(cond_id),
+                    consequent: bb1,
+                    consequent_span: None,
+                    alternate: bb2,
+                    alternate_span: None,
+                    fallthrough: bb3,
+                    id: EvaluationOrder::from_usize(2),
+                    span: None,
+                },
+                preds: ArenaOrderedSet::new_in(alloc),
+                phis: ArenaVec::new_in(&alloc),
+            },
         );
-        assert!(
-            violations.iter().any(|v| {
-                v.pass == "27_prune_unused_labels_hir"
-                    && v.scope == VerifyFunctionScope::Outer
-                    && v.invariant == "B3b"
-            }),
-            "expected B3b violation at 27_prune_unused_labels_hir, got: {violations:#?}"
+        blocks.insert(
+            bb1,
+            BasicBlock {
+                kind: BlockKind::Block,
+                id: bb1,
+                instructions: ArenaVec::from_iter_in([InstructionId::from_usize(1)], &alloc),
+                terminal: Terminal::Goto {
+                    block: bb3,
+                    variant: GotoVariant::Break,
+                    id: EvaluationOrder::from_usize(4),
+                    span: None,
+                },
+                preds: preds_bb1,
+                phis: ArenaVec::new_in(&alloc),
+            },
         );
+        blocks.insert(
+            bb2,
+            BasicBlock {
+                kind: BlockKind::Block,
+                id: bb2,
+                instructions: ArenaVec::from_iter_in([InstructionId::from_usize(2)], &alloc),
+                terminal: Terminal::Goto {
+                    block: bb3,
+                    variant: GotoVariant::Break,
+                    id: EvaluationOrder::from_usize(6),
+                    span: None,
+                },
+                preds: preds_bb2,
+                phis: ArenaVec::new_in(&alloc),
+            },
+        );
+        blocks.insert(
+            bb3,
+            BasicBlock {
+                kind: BlockKind::Block,
+                id: bb3,
+                instructions: ArenaVec::new_in(&alloc),
+                terminal: Terminal::Return {
+                    value: place(phi_id),
+                    return_variant: ReturnVariant::Explicit,
+                    id: EvaluationOrder::from_usize(7),
+                    span: None,
+                    effects: None,
+                },
+                preds: preds_bb3,
+                phis: ArenaVec::from_iter_in([phi], &alloc),
+            },
+        );
+
+        let func = HirFunction {
+            body_span: None,
+            id: None,
+            id_span: None,
+            self_binding: None,
+            name_hint: None,
+            fn_type: ReactFunctionType::Component,
+            params: ArenaVec::new_in(&alloc),
+            returns: place(ret_id),
+            context: ArenaVec::new_in(&alloc),
+            has_outer_lexical_reference: false,
+            body: HIR { entry: bb0, blocks },
+            instructions,
+            generator: false,
+            is_async: false,
+            is_memo_callback: false,
+            preserve_memo_callback_scope: false,
+            directives: ArenaVec::new_in(&alloc),
+            aliasing_effects: None,
+            span: None,
+        };
+
+        let mut scratch = hir::HirScratch::default();
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        let mut sink =
+            ViolationSink::new("test_phi_preds", VerifyFunctionScope::Outer, &mut seen, &mut out);
+        hir::verify_hir(
+            &func,
+            &env,
+            hir::HirStage { post_ssa: true, ..hir::HirStage::default() },
+            VerifyFunctionScope::Outer,
+            false,
+            false,
+            &mut scratch,
+            &mut sink,
+        );
+        let invariants: Vec<&str> = out.iter().map(|v| v.invariant).collect();
+        assert!(invariants.contains(&"B3a"), "expected B3a, got {invariants:?}");
+        assert!(invariants.contains(&"B3b"), "expected B3b, got {invariants:?}");
     }
 
     #[test]

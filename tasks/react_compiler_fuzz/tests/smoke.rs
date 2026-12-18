@@ -733,8 +733,8 @@ export function Clean({ items, prefix, onSelect }: any) {
             clean_full.failures
         );
 
-        // 2. Real Bug C1 (`prune_unused_labels_hir` stale phi operands B3a/B3b) caught end-to-end
-        // in both compile (`Default`) and read-only lint (`Lint`) profiles.
+        // 2. Fixed Bug C1 (`prune_unused_labels_hir` phi operand key rewrite): now passes
+        // IR verification cleanly in both compile (`Default`) and read-only lint (`Lint`) profiles.
         let c1_src = r"
 export function LabeledPhi({ cond, a, b }: any) {
   let x = 0;
@@ -751,21 +751,8 @@ export function LabeledPhi({ cond, a, b }: any) {
         for profile in [FuzzProfile::Default, FuzzProfile::Lint] {
             let c1_res = runner.check(c1_src, st, profile, "verify_c1", None);
             assert!(
-                c1_res.failures.iter().any(|f| {
-                    f.signature.oracle_kind == OracleKind::IrVerification
-                        && f.signature.message == "27_prune_unused_labels_hir:B3a (outer)"
-                        && f.known_issue == Some("KNOWN-IR-prune-unused-labels-hir-stale-phi")
-                }),
-                "expected real C1 B3a IR violation under {profile:?}, got: {:?}",
-                c1_res.failures
-            );
-            assert!(
-                c1_res.failures.iter().any(|f| {
-                    f.signature.oracle_kind == OracleKind::IrVerification
-                        && f.signature.message == "27_prune_unused_labels_hir:B3b (outer)"
-                        && f.known_issue == Some("KNOWN-IR-prune-unused-labels-hir-stale-phi")
-                }),
-                "expected real C1 B3b IR violation under {profile:?}, got: {:?}",
+                c1_res.failures.is_empty(),
+                "expected zero IR violations after C1 fix under {profile:?}, got: {:?}",
                 c1_res.failures
             );
         }
