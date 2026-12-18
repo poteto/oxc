@@ -109,9 +109,6 @@ fn async_callable_contexts_prepending_array_spread_loop() {
 }
 
 #[test]
-#[should_panic(
-    expected = "optional-member-chain: expected optional member chain > 500 links to bail out with Todo"
-)]
 fn optional_member_chain_enforces_max_length() {
     let mut source = String::from("function Component(props) {\n  const value = props?.a");
     for _ in 0..599 {

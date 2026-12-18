@@ -25,8 +25,7 @@ use oxc_syntax::xml_entities::{decode_entities, decode_entity};
 
 use crate::react_compiler_lowering::FunctionNode;
 use crate::react_compiler_lowering::find_context_identifiers::find_context_identifiers;
-use crate::react_compiler_lowering::hir_builder::HirBuilder;
-use crate::react_compiler_lowering::hir_builder::is_always_reserved_word;
+use crate::react_compiler_lowering::hir_builder::{HirBuilder, WipBlock, is_always_reserved_word};
 use crate::react_compiler_lowering::identifier_loc_index::IdentifierLocIndex;
 use crate::react_compiler_lowering::identifier_loc_index::build_identifier_loc_index;
 
@@ -2854,23 +2853,96 @@ fn lower_assignment_target_default<'a>(
 /// flag, so a node "is in optional context" iff itself or anything deeper in its
 /// receiver spine is optional. This is the predicate Babel used to decide whether
 /// a node became `Optional{Member,Call}Expression` (vs a plain member/call).
-fn expr_contains_optional(expr: &oxc::Expression) -> bool {
-    match expr {
-        oxc::Expression::CallExpression(c) => c.optional || expr_contains_optional(&c.callee),
-        oxc::Expression::StaticMemberExpression(m) => {
-            m.optional || expr_contains_optional(&m.object)
+fn expr_contains_optional(mut expr: &oxc::Expression) -> bool {
+    loop {
+        match expr {
+            oxc::Expression::CallExpression(c) => {
+                if c.optional {
+                    return true;
+                }
+                expr = &c.callee;
+            }
+            oxc::Expression::StaticMemberExpression(m) => {
+                if m.optional {
+                    return true;
+                }
+                expr = &m.object;
+            }
+            oxc::Expression::ComputedMemberExpression(m) => {
+                if m.optional {
+                    return true;
+                }
+                expr = &m.object;
+            }
+            oxc::Expression::PrivateFieldExpression(p) => {
+                if p.optional {
+                    return true;
+                }
+                expr = &p.object;
+            }
+            // A non-null assertion does not end the chain: `a?.b!()` is still an
+            // optional call in Babel's AST.
+            oxc::Expression::TSNonNullExpression(t) => {
+                expr = &t.expression;
+            }
+            _ => return false,
         }
-        oxc::Expression::ComputedMemberExpression(m) => {
-            m.optional || expr_contains_optional(&m.object)
-        }
-        oxc::Expression::PrivateFieldExpression(p) => {
-            p.optional || expr_contains_optional(&p.object)
-        }
-        // A non-null assertion does not end the chain: `a?.b!()` is still an
-        // optional call in Babel's AST.
-        oxc::Expression::TSNonNullExpression(t) => expr_contains_optional(&t.expression),
-        _ => false,
     }
+}
+
+/// Enforce [`MAX_MEMBER_CHAIN_LENGTH`] across the receiver spine of an optional
+/// chain so long generated optional chains bail out cleanly with a `Todo`
+/// instead of overflowing the stack or triggering quadratic lowering.
+fn check_optional_chain_length(chain: &oxc::ChainExpression<'_>) -> Result<(), OxcDiagnostic> {
+    let mut links = 0usize;
+    let mut current: Option<&oxc::Expression<'_>> = match &chain.expression {
+        oxc::ChainElement::CallExpression(c) => {
+            links += 1;
+            Some(&c.callee)
+        }
+        oxc::ChainElement::TSNonNullExpression(t) => Some(&t.expression),
+        oxc::ChainElement::StaticMemberExpression(m) => {
+            links += 1;
+            Some(&m.object)
+        }
+        oxc::ChainElement::ComputedMemberExpression(m) => {
+            links += 1;
+            Some(&m.object)
+        }
+        oxc::ChainElement::PrivateFieldExpression(p) => {
+            links += 1;
+            Some(&p.object)
+        }
+    };
+    while let Some(expr) = current {
+        current = match expr {
+            oxc::Expression::CallExpression(c) => {
+                links += 1;
+                Some(&c.callee)
+            }
+            oxc::Expression::StaticMemberExpression(m) => {
+                links += 1;
+                Some(&m.object)
+            }
+            oxc::Expression::ComputedMemberExpression(m) => {
+                links += 1;
+                Some(&m.object)
+            }
+            oxc::Expression::PrivateFieldExpression(p) => {
+                links += 1;
+                Some(&p.object)
+            }
+            oxc::Expression::TSNonNullExpression(t) => Some(&t.expression),
+            _ => None,
+        };
+        if links > MAX_MEMBER_CHAIN_LENGTH {
+            return Err(diagnostics::todo_member_expression_chain_too_long(
+                chain.span,
+                MAX_MEMBER_CHAIN_LENGTH,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Lower an oxc `ChainExpression` (`a?.b?.c()` etc.). oxc represents the whole
@@ -2884,6 +2956,7 @@ fn lower_chain_expression<'a>(
     builder: &mut HirBuilder<'a, '_>,
     chain: &oxc::ChainExpression<'a>,
 ) -> Result<InstructionValue<'a>, OxcDiagnostic> {
+    check_optional_chain_length(chain)?;
     match &chain.expression {
         oxc::ChainElement::CallExpression(call) => {
             lower_optional_call_expression_impl(builder, call, None)
@@ -2915,8 +2988,11 @@ fn lower_chain_expression<'a>(
 /// to detect optional-context member/call nodes.
 fn lower_chain_subexpr<'a>(
     builder: &mut HirBuilder<'a, '_>,
-    expr: &oxc::Expression<'a>,
+    mut expr: &oxc::Expression<'a>,
 ) -> Result<InstructionValue<'a>, OxcDiagnostic> {
+    while let oxc::Expression::TSNonNullExpression(ts) = expr {
+        expr = &ts.expression;
+    }
     match expr {
         oxc::Expression::StaticMemberExpression(_)
         | oxc::Expression::ComputedMemberExpression(_)
@@ -2930,9 +3006,20 @@ fn lower_chain_subexpr<'a>(
         oxc::Expression::CallExpression(call) if expr_contains_optional(expr) => {
             lower_optional_call_expression_impl(builder, call, None)
         }
-        oxc::Expression::TSNonNullExpression(ts) => lower_chain_subexpr(builder, &ts.expression),
         _ => lower_expression(builder, expr),
     }
+}
+
+struct OptionalMemberFrame<'a, 'ast> {
+    member: &'ast oxc::MemberExpression<'a>,
+    span: Option<Span>,
+    optional: bool,
+    place: Place,
+    continuation_block: WipBlock,
+    consequent: WipBlock,
+    alternate: BlockId,
+    test_block_id: BlockId,
+    prev_current: WipBlock,
 }
 
 /// Returns `(object, value_place)`. The `value_place` holds the result temporary;
@@ -2944,23 +3031,125 @@ fn lower_optional_member_expression_impl<'a>(
     member: &oxc::MemberExpression<'a>,
     parent_alternate: Option<BlockId>,
 ) -> Result<(Place, Place), OxcDiagnostic> {
-    let optional = member.optional();
-    let span = Some(member.span());
-    let place = build_temporary_place(builder, span);
-    let continuation_block = builder.reserve(builder.current_block_kind());
-    let continuation_id = continuation_block.id;
-    let consequent = builder.reserve(BlockKind::Value);
+    // Walk the contiguous member spine iteratively once (O(N)) rather than
+    // recursing per member and rescanning `expr_contains_optional` (O(N^2)).
+    let mut all_members = vec![member];
+    let mut cur_obj = member.object();
+    while let Some(inner) = cur_obj.as_member_expression() {
+        if all_members.len() == MAX_MEMBER_CHAIN_LENGTH {
+            return Err(diagnostics::todo_member_expression_chain_too_long(
+                member.span(),
+                MAX_MEMBER_CHAIN_LENGTH,
+            ));
+        }
+        all_members.push(inner);
+        cur_obj = inner.object();
+    }
 
-    // Block to evaluate if the receiver is null/undefined — sets result to undefined.
-    // Only create an alternate when first entering an optional subtree.
-    let alternate = if let Some(parent_alt) = parent_alternate {
-        Ok(parent_alt)
+    let base_has_optional = expr_contains_optional(cur_obj);
+    let opt_end = if base_has_optional {
+        all_members.len() - 1
     } else {
-        builder.try_enter(BlockKind::Value, |builder, _block_id| {
-            let temp = lower_value_to_temporary(
-                builder,
-                InstructionValue::Primitive { value: PrimitiveValue::Undefined, span },
-            )?;
+        all_members.iter().rposition(|m| m.optional()).unwrap_or(0)
+    };
+    let opt_members = &all_members[..=opt_end];
+
+    let mut frames = Vec::with_capacity(opt_members.len());
+    let mut current_alternate = parent_alternate;
+
+    for &m in opt_members {
+        let optional = m.optional();
+        let span = Some(m.span());
+        let place = build_temporary_place(builder, span);
+        let continuation_block = builder.reserve(builder.current_block_kind());
+        let continuation_id = continuation_block.id;
+        let consequent = builder.reserve(BlockKind::Value);
+
+        // Block to evaluate if the receiver is null/undefined — sets result to undefined.
+        // Only create an alternate when first entering an optional subtree.
+        let alternate = if let Some(parent_alt) = current_alternate {
+            parent_alt
+        } else {
+            builder.try_enter(BlockKind::Value, |builder, _block_id| {
+                let temp = lower_value_to_temporary(
+                    builder,
+                    InstructionValue::Primitive { value: PrimitiveValue::Undefined, span },
+                )?;
+                lower_value_to_temporary(
+                    builder,
+                    InstructionValue::StoreLocal {
+                        lvalue: LValue { kind: InstructionKind::Const, place },
+                        value: temp,
+                        span,
+                    },
+                )?;
+                Ok(Terminal::Goto {
+                    block: continuation_id,
+                    variant: GotoVariant::Break,
+                    id: EvaluationOrder::UNSET,
+                    span,
+                })
+            })?
+        };
+        current_alternate = Some(alternate);
+
+        let test_wip = builder.reserve(BlockKind::Value);
+        let test_block_id = test_wip.id;
+        let prev_current = builder.swap_current(test_wip);
+
+        frames.push(OptionalMemberFrame {
+            member: m,
+            span,
+            optional,
+            place,
+            continuation_block,
+            consequent,
+            alternate,
+            test_block_id,
+            prev_current,
+        });
+    }
+
+    let innermost_alternate = frames.last().unwrap().alternate;
+    let base_expr = opt_members[opt_end].object();
+    let mut current_obj = match base_expr {
+        oxc::Expression::CallExpression(opt_call) if base_has_optional => {
+            let value =
+                lower_optional_call_expression_impl(builder, opt_call, Some(innermost_alternate))?;
+            lower_value_to_temporary(builder, value)?
+        }
+        // `a?.b!.c`: the non-null assertion keeps the chain going, so the
+        // optional link inside it must still be lowered as optional.
+        oxc::Expression::TSNonNullExpression(_) => {
+            let value = lower_chain_subexpr(builder, base_expr)?;
+            lower_value_to_temporary(builder, value)?
+        }
+        other => lower_expression_to_temporary(builder, other)?,
+    };
+
+    let mut result = (current_obj, current_obj);
+    for frame in frames.into_iter().rev() {
+        let obj = current_obj;
+        let continuation_id = frame.continuation_block.id;
+        let place = frame.place;
+        let span = frame.span;
+
+        builder.finish_entered_block(
+            frame.prev_current,
+            Terminal::Branch {
+                test: obj,
+                consequent: frame.consequent.id,
+                alternate: frame.alternate,
+                fallthrough: continuation_id,
+                id: EvaluationOrder::UNSET,
+                span,
+            },
+        );
+
+        // Block to evaluate if the receiver is non-null/undefined.
+        builder.try_enter_reserved(frame.consequent, |builder| {
+            let lowered = lower_member_expression_impl(builder, frame.member, Some(obj))?;
+            let temp = lower_value_to_temporary(builder, lowered.value)?;
             lower_value_to_temporary(
                 builder,
                 InstructionValue::StoreLocal {
@@ -2975,84 +3164,24 @@ fn lower_optional_member_expression_impl<'a>(
                 id: EvaluationOrder::UNSET,
                 span,
             })
-        })
-    }?;
+        })?;
 
-    let object_expr = member.object();
-    let mut object: Option<Place> = None;
-    let test_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
-        match object_expr {
-            oxc::Expression::StaticMemberExpression(_)
-            | oxc::Expression::ComputedMemberExpression(_)
-            | oxc::Expression::PrivateFieldExpression(_)
-                if expr_contains_optional(object_expr) =>
-            {
-                let object_member = object_expr.as_member_expression().unwrap();
-                let (_obj, value) =
-                    lower_optional_member_expression_impl(builder, object_member, Some(alternate))?;
-                object = Some(value);
-            }
-            oxc::Expression::CallExpression(opt_call) if expr_contains_optional(object_expr) => {
-                let value =
-                    lower_optional_call_expression_impl(builder, opt_call, Some(alternate))?;
-                let value_place = lower_value_to_temporary(builder, value)?;
-                object = Some(value_place);
-            }
-            // `a?.b!.c`: the non-null assertion keeps the chain going, so the
-            // optional link inside it must still be lowered as optional.
-            oxc::Expression::TSNonNullExpression(_) => {
-                let value = lower_chain_subexpr(builder, object_expr)?;
-                object = Some(lower_value_to_temporary(builder, value)?);
-            }
-            other => {
-                object = Some(lower_expression_to_temporary(builder, other)?);
-            }
-        }
-        let test_place = *object.as_ref().unwrap();
-        Ok(Terminal::Branch {
-            test: test_place,
-            consequent: consequent.id,
-            alternate,
-            fallthrough: continuation_id,
-            id: EvaluationOrder::UNSET,
-            span,
-        })
-    });
-
-    let obj = object.unwrap();
-
-    // Block to evaluate if the receiver is non-null/undefined.
-    builder.try_enter_reserved(consequent, |builder| {
-        let lowered = lower_member_expression_impl(builder, member, Some(obj))?;
-        let temp = lower_value_to_temporary(builder, lowered.value)?;
-        lower_value_to_temporary(
-            builder,
-            InstructionValue::StoreLocal {
-                lvalue: LValue { kind: InstructionKind::Const, place },
-                value: temp,
+        builder.terminate_with_continuation(
+            Terminal::Optional {
+                optional: frame.optional,
+                test: frame.test_block_id,
+                fallthrough: continuation_id,
+                id: EvaluationOrder::UNSET,
                 span,
             },
-        )?;
-        Ok(Terminal::Goto {
-            block: continuation_id,
-            variant: GotoVariant::Break,
-            id: EvaluationOrder::UNSET,
-            span,
-        })
-    })?;
+            frame.continuation_block,
+        );
 
-    builder.terminate_with_continuation(
-        Terminal::Optional {
-            optional,
-            test: test_block?,
-            fallthrough: continuation_id,
-            id: EvaluationOrder::UNSET,
-            span,
-        },
-        continuation_block,
-    );
+        current_obj = place;
+        result = (obj, place);
+    }
 
-    Ok((obj, place))
+    Ok(result)
 }
 
 /// Lower an oxc optional `CallExpression` (a call link inside a `ChainExpression`).

@@ -222,13 +222,11 @@ fn is_state_setter_name(name: &str) -> bool {
         || name.ends_with("Dispatch")
 }
 
-/// Fixtures skipped by default in fast smoke/mutation sweeps because they either
-/// take >10s under debug assertions or trigger Bug 2 (`SIGABRT` stack overflow /
-/// >120s hang when `.` is mutated into `?.` on a 500+ link member chain).
-pub const KNOWN_PATHOLOGICAL_FIXTURES: [&str; 3] = [
+/// Fixtures skipped by default in fast smoke/mutation sweeps because they are
+/// intentionally oversized stress fixtures for fast debug runs.
+pub const KNOWN_PATHOLOGICAL_FIXTURES: [&str; 2] = [
     "cfg-many-sequential-blocks.js",
     "error.todo-member-expression-chain-too-long.js",
-    "member-expression-chain-at-limit.js",
 ];
 
 pub fn is_known_pathological_fixture(path: &str) -> bool {
