@@ -1,4 +1,4 @@
-//! Deterministic expected-fail performance regression guards for `oxc_react_compiler`.
+//! Deterministic performance regression guards for `oxc_react_compiler`.
 //!
 //! Each test below guards a specific algorithmic or memory bottleneck using
 //! deterministic system-heap allocation counts and byte totals (via a test-only
@@ -7,9 +7,6 @@
 //! `Allocator::used_bytes()` deltas. Because zero wall-clock timers are used in
 //! assertions, these checks are 100% deterministic across debug/release builds
 //! and loaded CI runners.
-//!
-//! All 6 tests start as `#[should_panic(expected = "...")]` on the base stack and
-//! flip to normal passing tests as the corresponding optimization PRs land.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -445,7 +442,6 @@ fn perf_non_react_lint_bailout_zero_allocs() {
 }
 
 #[test]
-#[should_panic(expected = "superlinear HIR analysis scaling")]
 fn perf_superlinear_hir_analyses_linear_scaling() {
     let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::tsx().with_module(true);
