@@ -464,15 +464,6 @@ fn run_ir_invariants() {
             invariants: &["B4d"],
             fixtures: &["default-parameter-captures-non-plain-ref-param.js"],
         },
-        // `optimize_for_ssr` deletes `useReducer` `dispatch` definitions while leaving
-        // live closure captures referencing the deleted identifier.
-        AllowlistGroup {
-            bug_id: "optimize_for_ssr-dropped-dispatch",
-            pass: "13_optimize_for_ssr",
-            scope: VerifyFunctionScope::Outer,
-            invariants: &["B4d"],
-            fixtures: &["ssr/ssr-use-reducer-initializer.js", "ssr/ssr-use-reducer.js"],
-        },
         // Pre-existing `build_reactive_function` bug: emits a labeled break to a
         // non-enclosing label (`E1a`), which `assert_well_formed_break_targets`
         // immediately rejects with an `Invariant` diagnostic.

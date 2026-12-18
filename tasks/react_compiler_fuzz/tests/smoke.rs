@@ -642,8 +642,8 @@ export function TryCatchSsr(props: any) {{
             );
         }
 
-        // Genuine SSR dropped state setter still matches KNOWN-BUG-7.
-        let bug7_repro = r#"
+        // SSR state setter regression (formerly Bug 7) now preserves live `setVal` cleanly.
+        let ssr_setter_repro = r#"
 import { useState } from "react";
 export function SsrSetter(props: any) {
   const [val, setVal] = useState(0);
@@ -653,14 +653,13 @@ export function SsrSetter(props: any) {
   return <div>{val}</div>;
 }
 "#;
-        let bug7_res = runner.check(bug7_repro, st, FuzzProfile::Ssr, "ssr_bug7", None);
+        let ssr_setter_res =
+            runner.check(ssr_setter_repro, st, FuzzProfile::Ssr, "ssr_setter_fixed", None);
+        assert!(ssr_setter_res.rewritten);
         assert!(
-            bug7_res.failures.iter().any(|f| {
-                f.signature.oracle_kind == OracleKind::NewlyUnresolvedReference
-                    && f.known_issue == Some("KNOWN-BUG-7-ssr-dropped-state-setter")
-            }),
-            "expected genuine SSR dropped state setter to match KNOWN-BUG-7, got: {:?}",
-            bug7_res.failures
+            ssr_setter_res.failures.is_empty(),
+            "expected live SSR state setter to compile cleanly, got: {:?}",
+            ssr_setter_res.failures
         );
 
         // Genuine leaked generic `<T>` parameter under Gating still matches KNOWN-BUG-11.
@@ -788,7 +787,7 @@ export function LabeledPhi({ cond, a, b }: any) {
             );
         }
 
-        // 3. Real Bug D2 (`optimize_for_ssr` dangling dispatch capture B4d) caught under SSR.
+        // 3. SSR `useReducer` dispatch (formerly Bug D2) now passes IR verification cleanly.
         let d2_src = r#"
 import { useReducer } from "react";
 export function SsrReducer() {
@@ -798,13 +797,12 @@ export function SsrReducer() {
 }
 "#;
         let d2_res = runner.check(d2_src, st, FuzzProfile::Ssr, "verify_d2", None);
+        assert!(d2_res.rewritten);
         assert!(
-            d2_res.failures.iter().any(|f| {
-                f.signature.oracle_kind == OracleKind::IrVerification
-                    && f.signature.message == "13_optimize_for_ssr:B4d (outer)"
-                    && f.known_issue == Some("KNOWN-IR-ssr-dangling-setter-or-dispatch")
+            d2_res.failures.iter().all(|f| {
+                !f.signature.message.starts_with("13_optimize_for_ssr:") && f.known_issue.is_some()
             }),
-            "expected real D2 B4d IR violation under SSR, got: {:?}",
+            "expected zero 13_optimize_for_ssr or unexpected failures for SSR useReducer after D2 fix, got: {:?}",
             d2_res.failures
         );
     });

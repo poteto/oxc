@@ -215,7 +215,6 @@ function Component() {
 // SSR compiling live `useState` setter / `useReducer` dispatch
 // =============================================================================
 #[test]
-#[should_panic(expected = "useState live setter: newly unresolved value refs [\"setVal\"]")]
 fn ssr_preserves_live_state_setters_and_dispatch() {
     let st = SourceType::tsx().with_module(true);
 

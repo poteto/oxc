@@ -699,7 +699,7 @@ function Component({ items, prefix, onSelect }) {
     }
 
     #[test]
-    fn detects_d2_optimize_for_ssr_dangling_dispatch_capture() {
+    fn ssr_use_reducer_has_no_dangling_dispatch_capture() {
         let source = "\
 import { useReducer } from 'react';
 function Component() {
@@ -724,12 +724,8 @@ function Component() {
             VerifyOptions::selective(),
         );
         assert!(
-            violations.iter().any(|v| {
-                v.pass == "13_optimize_for_ssr"
-                    && v.scope == VerifyFunctionScope::Outer
-                    && v.invariant == "B4d"
-            }),
-            "expected B4d violation at 13_optimize_for_ssr, got: {violations:#?}"
+            violations.iter().all(|v| v.pass != "13_optimize_for_ssr"),
+            "expected no 13_optimize_for_ssr violations after D2 fix, got: {violations:#?}"
         );
     }
 
