@@ -1860,11 +1860,14 @@ impl<'a, 'e> DependencyCollectionContext<'a, 'e> {
         self.visit_dependency(dep, env);
     }
 
-    fn visit_dependency(&mut self, dep: ReactiveScopeDependency<'a>, env: &mut Environment<'a>) {
-        let ident = &env.identifiers[dep.identifier];
-        let decl_id = ident.declaration_id;
-
-        // Record scope declarations for values used outside their declaring scope
+    /// Record scope declarations for a binding declared inside one or more
+    /// reactive scopes when it is referenced or reassigned outside them.
+    fn record_scope_declarations(
+        &mut self,
+        identifier_id: IdentifierId,
+        env: &mut Environment<'a>,
+    ) {
+        let decl_id = env.identifiers[identifier_id].declaration_id;
         if let Some(original_decl) = &self.declarations[decl_id]
             && !original_decl.scope_stack.is_empty()
         {
@@ -1880,14 +1883,19 @@ impl<'a, 'e> DependencyCollectionContext<'a, 'e> {
                     if !already_declared {
                         let orig_scope_id = *orig_scope_stack.last().unwrap();
                         let new_decl = ReactiveScopeDeclaration {
-                            identifier: dep.identifier,
+                            identifier: identifier_id,
                             scope: orig_scope_id,
                         };
-                        env.scopes[scope_id].declarations.push((dep.identifier, new_decl));
+                        env.scopes[scope_id].declarations.push((identifier_id, new_decl));
                     }
                 }
             }
         }
+    }
+
+    fn visit_dependency(&mut self, dep: ReactiveScopeDependency<'a>, env: &mut Environment<'a>) {
+        // Record scope declarations for values used outside their declaring scope
+        self.record_scope_declarations(dep.identifier, env);
 
         // Handle ref.current access
         let dep = if is_use_ref_type(&env.types[env.identifiers[dep.identifier].type_])
@@ -1921,6 +1929,12 @@ impl<'a, 'e> DependencyCollectionContext<'a, 'e> {
     }
 
     fn visit_reassignment(&mut self, place: &Place, env: &mut Environment<'a>) {
+        // Unlike the TS implementation, hoist declarations of variables declared
+        // inside an earlier reactive scope when they are reassigned outside that
+        // scope; otherwise the binding stays block-scoped inside the earlier `if`
+        // guard and throws a `ReferenceError` at the reassignment site.
+        self.record_scope_declarations(place.identifier, env);
+
         let dep = ReactiveScopeDependency {
             identifier: place.identifier,
             reactive: place.reactive,

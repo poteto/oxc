@@ -174,9 +174,6 @@ export function Component({ pos }: { pos: number }) {
 /// A variable declared inside a reactive scope and reassigned
 /// outside that scope must be hoisted in `scope.declarations`.
 #[test]
-#[should_panic(
-    expected = "reassigned scope declaration must have zero newly unresolved references"
-)]
 fn scope_decl_reassigned_outside_scope() {
     let src = r"
 export function Component({ a = 1, b, ...rest }: any) {
