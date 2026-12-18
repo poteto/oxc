@@ -314,7 +314,6 @@ function fifth(let = 1) {
 // `enable_emit_hook_guards` with `await` inside hook call arguments
 // =============================================================================
 #[test]
-#[should_panic(expected = "`await` is only allowed within async functions")]
 fn hook_guards_await_in_hook_args_produces_parseable_js() {
     let source = r#"
 import { useRef } from "react";

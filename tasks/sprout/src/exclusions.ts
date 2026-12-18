@@ -193,6 +193,10 @@ export const runtimeExclusions = new Map([
     "Analysis-only fixture references undefined helpers: someCondition, iconOnly, showPrice, item, View, Button",
   ],
   [
+    "flag-enable-emit-hook-guards-async-await.tsx",
+    "Async component awaiting before hook calls cannot execute in React's synchronous client renderer",
+  ],
+  [
     "function-decl-shadowed-by-inner-const.js",
     "Analysis-only fixture references undefined helpers: makeInit",
   ],

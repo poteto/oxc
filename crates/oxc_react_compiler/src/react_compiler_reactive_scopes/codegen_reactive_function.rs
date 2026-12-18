@@ -3940,34 +3940,185 @@ fn ox_create_hook_guard<'a>(
     oxc_ast::ast::Statement::new_try_statement(SPAN, try_block, None, Some(finalizer), ast)
 }
 
+struct ContainsUnwrappedAwaitOrYield {
+    found: bool,
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for ContainsUnwrappedAwaitOrYield {
+    fn visit_await_expression(&mut self, _it: &oxc::AwaitExpression<'a>) {
+        self.found = true;
+    }
+
+    fn visit_yield_expression(&mut self, _it: &oxc::YieldExpression<'a>) {
+        self.found = true;
+    }
+
+    // Do not cross nested function or static-block boundaries: an `await` or
+    // `yield` inside an inner async/generator function is valid inside the
+    // synchronous hook-guard IIFE.
+    fn visit_function(&mut self, _it: &oxc::Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _it: &oxc::ArrowFunctionExpression<'a>) {}
+
+    fn visit_static_block(&mut self, _it: &oxc::StaticBlock<'a>) {}
+}
+
+fn ox_expr_contains_unwrapped_await_or_yield(expr: &oxc::Expression<'_>) -> bool {
+    let mut visitor = ContainsUnwrappedAwaitOrYield { found: false };
+    oxc_ast_visit::Visit::visit_expression(&mut visitor, expr);
+    visitor.found
+}
+
+fn ox_arg_contains_unwrapped_await_or_yield(arg: &oxc::Argument<'_>) -> bool {
+    let mut visitor = ContainsUnwrappedAwaitOrYield { found: false };
+    oxc_ast_visit::Visit::visit_argument(&mut visitor, arg);
+    visitor.found
+}
+
 /// Build a call expression for `CallExpression`/`MethodCall`, matching TS
 /// `createCallExpression`: with `enableEmitHookGuards` in client mode, hook
 /// calls are wrapped in a guarded IIFE:
 /// `(function () { try { $dispatcherGuard(2); return <call>; } finally { $dispatcherGuard(3); } })()`
+///
+/// Unlike the TS implementation, when the callee or any argument contains an
+/// un-nested `await` or `yield`, evaluate those expressions outside the
+/// synchronous IIFE and pass them in as IIFE parameters so the emitted JS
+/// remains syntactically valid and preserves JS left-to-right evaluation order
+/// and `this` binding.
 fn ox_create_call_expression<'a>(
-    cx: &OxcContext<'a, '_>,
-    callee: oxc::Expression<'a>,
-    arguments: oxc_allocator::ArenaVec<'a, oxc::Argument<'a>>,
+    cx: &mut OxcContext<'a, '_>,
+    mut callee: oxc::Expression<'a>,
+    mut arguments: oxc_allocator::ArenaVec<'a, oxc::Argument<'a>>,
     callee_id: IdentifierId,
     span: Span,
 ) -> oxc::Expression<'a> {
-    let ast = &cx.ast;
-    let call_expr =
-        oxc_ast::ast::Expression::new_call_expression(span, callee, None, arguments, false, ast);
     // The hook-kind lookup only runs with guards enabled, keeping the default
     // codegen path free of per-call shape probing.
-    let Some(guard_name) = cx.env.hook_guard_name.as_deref() else {
-        return call_expr;
+    let Some(guard_name) = cx.env.hook_guard_name else {
+        return oxc_ast::ast::Expression::new_call_expression(
+            span, callee, None, arguments, false, &cx.ast,
+        );
     };
     if cx.env.output_mode != OutputMode::Client
         || cx.env.get_hook_kind_for_id(callee_id).ok().flatten().is_none()
     {
-        return call_expr;
+        return oxc_ast::ast::Expression::new_call_expression(
+            span, callee, None, arguments, false, &cx.ast,
+        );
     }
+
+    let callee_has_await = ox_expr_contains_unwrapped_await_or_yield(&callee);
+    let args_have_await = arguments.iter().any(ox_arg_contains_unwrapped_await_or_yield);
+
+    let mut iife_param_items = oxc_allocator::ArenaVec::new_in(&cx.ast);
+    let mut iife_rest_param = None;
+    let mut iife_args = oxc_allocator::ArenaVec::new_in(&cx.ast);
+
+    if callee_has_await || args_have_await {
+        let hoist_expr =
+            |cx: &mut OxcContext<'a, '_>,
+             expr: oxc::Expression<'a>,
+             param_items: &mut oxc_allocator::ArenaVec<'a, oxc::FormalParameter<'a>>,
+             call_args: &mut oxc_allocator::ArenaVec<'a, oxc::Argument<'a>>|
+             -> oxc::Expression<'a> {
+                let name = cx.fresh_temp_name(false);
+                let binding =
+                    oxc_ast::ast::BindingPattern::new_binding_identifier(SPAN, name, &cx.ast);
+                param_items.push(oxc_ast::ast::FormalParameter::new_plain(SPAN, binding, &cx.ast));
+                call_args.push(oxc::Argument::from(expr));
+                oxc_ast::ast::Expression::new_identifier(SPAN, name, &cx.ast)
+            };
+
+        // Hoist callee / receiver subexpressions first to preserve JS evaluation
+        // order and `this` binding for member calls.
+        callee = match callee {
+            oxc::Expression::Identifier(_) => callee,
+            oxc::Expression::StaticMemberExpression(member) => {
+                let mut member = member.unbox();
+                if !matches!(member.object, oxc::Expression::Super(_))
+                    && (ox_expr_contains_unwrapped_await_or_yield(&member.object)
+                        || !matches!(member.object, oxc::Expression::Identifier(_)))
+                {
+                    member.object =
+                        hoist_expr(cx, member.object, &mut iife_param_items, &mut iife_args);
+                }
+                oxc::Expression::StaticMemberExpression(oxc_allocator::ArenaBox::new_in(
+                    member, &cx.ast,
+                ))
+            }
+            oxc::Expression::ComputedMemberExpression(member) => {
+                let mut member = member.unbox();
+                if !matches!(member.object, oxc::Expression::Super(_))
+                    && (ox_expr_contains_unwrapped_await_or_yield(&member.object)
+                        || !matches!(member.object, oxc::Expression::Identifier(_)))
+                {
+                    member.object =
+                        hoist_expr(cx, member.object, &mut iife_param_items, &mut iife_args);
+                }
+                member.expression =
+                    hoist_expr(cx, member.expression, &mut iife_param_items, &mut iife_args);
+                oxc::Expression::ComputedMemberExpression(oxc_allocator::ArenaBox::new_in(
+                    member, &cx.ast,
+                ))
+            }
+            oxc::Expression::PrivateFieldExpression(member) => {
+                let mut member = member.unbox();
+                if !matches!(member.object, oxc::Expression::Super(_))
+                    && (ox_expr_contains_unwrapped_await_or_yield(&member.object)
+                        || !matches!(member.object, oxc::Expression::Identifier(_)))
+                {
+                    member.object =
+                        hoist_expr(cx, member.object, &mut iife_param_items, &mut iife_args);
+                }
+                oxc::Expression::PrivateFieldExpression(oxc_allocator::ArenaBox::new_in(
+                    member, &cx.ast,
+                ))
+            }
+            other => hoist_expr(cx, other, &mut iife_param_items, &mut iife_args),
+        };
+
+        if args_have_await {
+            let has_spread =
+                arguments.iter().any(|arg| matches!(arg, oxc::Argument::SpreadElement(_)));
+            if has_spread {
+                let rest_name = cx.fresh_temp_name(false);
+                let rest_binding =
+                    oxc_ast::ast::BindingPattern::new_binding_identifier(SPAN, rest_name, &cx.ast);
+                let rest_elem = oxc_ast::ast::BindingRestElement::new(SPAN, rest_binding, &cx.ast);
+                iife_rest_param = Some(oxc_ast::ast::FormalParameterRest::boxed(
+                    SPAN,
+                    [],
+                    rest_elem,
+                    None,
+                    &cx.ast,
+                ));
+                iife_args.extend(arguments);
+                let spread_arg = oxc_ast::ast::Argument::new_spread_element(
+                    SPAN,
+                    oxc_ast::ast::Expression::new_identifier(SPAN, rest_name, &cx.ast),
+                    &cx.ast,
+                );
+                arguments = oxc_allocator::ArenaVec::from_value_in(spread_arg, &cx.ast);
+            } else {
+                let mut inner_args =
+                    oxc_allocator::ArenaVec::with_capacity_in(arguments.len(), &cx.ast);
+                for arg in arguments {
+                    let expr = arg.into_expression();
+                    let ident = hoist_expr(cx, expr, &mut iife_param_items, &mut iife_args);
+                    inner_args.push(oxc::Argument::from(ident));
+                }
+                arguments = inner_args;
+            }
+        }
+    }
+
+    let ast = &cx.ast;
+    let call_expr =
+        oxc_ast::ast::Expression::new_call_expression(span, callee, None, arguments, false, ast);
     let return_stmt = oxc_ast::ast::Statement::new_return_statement(SPAN, Some(call_expr), ast);
     let guarded = ox_create_hook_guard(
         ast,
-        guard_name,
+        guard_name.as_str(),
         oxc_allocator::ArenaVec::from_value_in(return_stmt, ast),
         GuardKind::AllowHook,
         GuardKind::DisallowHook,
@@ -3976,8 +4127,8 @@ fn ox_create_call_expression<'a>(
     let params = oxc_ast::ast::FormalParameters::boxed(
         SPAN,
         oxc_ast::ast::FormalParameterKind::FormalParameter,
-        [],
-        None,
+        iife_param_items,
+        iife_rest_param,
         ast,
     );
     let iife = oxc_ast::ast::Function::new(
@@ -3998,7 +4149,7 @@ fn ox_create_call_expression<'a>(
         SPAN,
         oxc::Expression::FunctionExpression(oxc_allocator::ArenaBox::new_in(iife, ast)),
         None,
-        [],
+        iife_args,
         false,
         ast,
     )
