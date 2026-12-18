@@ -473,3 +473,24 @@ fn perf_superlinear_hir_analyses_linear_scaling() {
         tern_l.heap_ops,
     );
 }
+
+/// A 160-link member chain with a mid-chain `?.` at link 80 must converge in a
+/// single fixpoint pass in `propagate_scope_dependencies_hir` rather than looping
+/// all 100 iterations when `reduce_maybe_optional_chains` undoes `union_with`.
+#[test]
+fn perf_optional_member_chain_fixpoint_converges_fast() {
+    let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut chain = String::from("props");
+    for i in 0..160 {
+        chain.push_str(if i == 80 { "?.a" } else { ".a" });
+    }
+    let src = format!("function Component(props: any) {{\n  return <div>{{{chain}}}</div>;\n}}\n");
+    let st = SourceType::tsx().with_module(true);
+    let metrics = measure_compile(&src, st, PluginOptions::default());
+    // Without the net-state fixpoint check this exceeds 1,500,000 heap ops; with the fix it is < 80,000.
+    assert!(
+        metrics.heap_ops < 200_000,
+        "160-link mid-chain optional member fixpoint allocated {} heap ops (expected < 200,000)",
+        metrics.heap_ops,
+    );
+}
