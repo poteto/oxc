@@ -344,7 +344,6 @@ async function Component(props: { x: Promise<number>; cond: boolean }) {
 // `gating` on `FunctionDeclaration` with TS overloads / namespace / sloppy dupes
 // =============================================================================
 #[test]
-#[should_panic(expected = "has already been declared")]
 fn gating_ts_overloads_namespaces_and_duplicate_fns() {
     let tsx = SourceType::tsx().with_module(true);
 

@@ -555,22 +555,22 @@ export function InlineAssign({ pos }: any) {
             bug3_res.failures
         );
 
-        // 5. True-positive SemanticError detection (known Bug 10 gating TS overloads).
-        let bug10_repro = r"
+        // 5. Gating TS overloads regression (formerly Bug 10) compiles cleanly with zero
+        //    duplicate-declaration semantic errors.
+        let overloaded_repro = r"
 export function Overloaded(props: { a: string }): any;
 export function Overloaded(props: { a: number }): any;
 export function Overloaded(props: { a: string | number }) {
   return <div>{props.a}</div>;
 }
 ";
-        let bug10_res = runner.check(bug10_repro, st, FuzzProfile::Gating, "bug10", None);
+        let overloaded_res =
+            runner.check(overloaded_repro, st, FuzzProfile::Gating, "overloaded_gating", None);
+        assert!(overloaded_res.rewritten);
         assert!(
-            bug10_res.failures.iter().any(|f| {
-                f.signature.oracle_kind == OracleKind::SemanticError
-                    && f.known_issue == Some("KNOWN-BUG-10-gating-duplicate-const-decl")
-            }),
-            "expected Bug 10 duplicate const semantic error, got: {:?}",
-            bug10_res.failures
+            overloaded_res.failures.is_empty(),
+            "expected gated TS overloads to compile cleanly, got: {:?}",
+            overloaded_res.failures
         );
 
         // 6. True-positive newly-discovered bug detection (NOT allowlisted -> `known_issue: None`):

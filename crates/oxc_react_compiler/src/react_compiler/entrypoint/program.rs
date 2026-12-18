@@ -30,7 +30,7 @@ use oxc_semantic::{AstNodes, NodeId, Scoping, Semantic, SemanticBuilder};
 use oxc_syntax::identifier::is_identifier_name;
 use oxc_syntax::keyword::is_reserved_keyword;
 use oxc_syntax::scope::ScopeId;
-use oxc_syntax::symbol::SymbolId;
+use oxc_syntax::symbol::{SymbolFlags, SymbolId};
 
 use super::compile_result::{
     CodegenFunction, CompileResult, FunctionCompilationOutcome, FunctionCompilationOutcomeKind,
@@ -2786,7 +2786,18 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for OxcVisitor<'a, '_> {
             let scope_id = *scope_id;
             if let Some(idx) = stmts.iter().position(|s| ox_declares_fn_with_scope(s, scope_id)) {
                 if *before {
-                    stmts.splice(idx..idx, std::mem::take(decls));
+                    // Keep hoisted gating helpers ahead of any contiguous TS
+                    // overload signatures so overloads stay adjacent to their
+                    // implementation.
+                    let mut insert_idx = idx;
+                    if let Some(target_name) = ox_fn_decl_name(&stmts[idx]) {
+                        while insert_idx > 0
+                            && ox_is_ts_overload_for_name(&stmts[insert_idx - 1], target_name)
+                        {
+                            insert_idx -= 1;
+                        }
+                    }
+                    stmts.splice(insert_idx..insert_idx, std::mem::take(decls));
                     return;
                 }
                 // Babel inserts each outlined function via `originalFn.insertAfter(...)`,
@@ -3055,6 +3066,12 @@ fn ox_apply_hoisted_gating<'a>(
         mode: OxcVisitMode::InsertOutlinedAfter { scope_id, decls, before: true },
     };
     oxc_ast_visit::VisitMut::visit_program(&mut visitor, program);
+    let OxcVisitMode::InsertOutlinedAfter { decls, .. } = visitor.mode else { unreachable!() };
+    if !decls.is_empty() {
+        let old_body = std::mem::replace(&mut program.body, ArenaVec::new_in(ast));
+        program.body.extend(decls);
+        program.body.extend(old_body);
+    }
 }
 
 /// Clone the original function with scope `scope_id` as an `Expression`
@@ -3218,6 +3235,94 @@ fn ox_declares_fn_with_scope(stmt: &Statement<'_>, scope_id: ScopeId) -> bool {
         }
         _ => false,
     }
+}
+
+/// Name of the `FunctionDeclaration` in `stmt` (bare, `export`, or `export default`).
+fn ox_fn_decl_name<'a>(stmt: &'a Statement<'a>) -> Option<&'a str> {
+    match stmt {
+        Statement::FunctionDeclaration(f) => f.id.as_ref().map(|id| id.name.as_str()),
+        Statement::ExportDeclaration(e) => match &e.declaration {
+            Declaration::FunctionDeclaration(f) => f.id.as_ref().map(|id| id.name.as_str()),
+            _ => None,
+        },
+        Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                f.id.as_ref().map(|id| id.name.as_str())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `stmt` is a bodyless TypeScript function overload signature for `name`.
+fn ox_is_ts_overload_for_name(stmt: &Statement<'_>, name: &str) -> bool {
+    let is_overload =
+        |f: &Function<'_>| f.body.is_none() && f.id.as_ref().is_some_and(|id| id.name == name);
+    match stmt {
+        Statement::FunctionDeclaration(f) => is_overload(f),
+        Statement::ExportDeclaration(e) => {
+            matches!(&e.declaration, Declaration::FunctionDeclaration(f) if is_overload(f))
+        }
+        Statement::ExportDefaultDeclaration(e) => {
+            matches!(&e.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(f) if is_overload(f))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a gated `FunctionDeclaration` must stay a `FunctionDeclaration`
+/// (via [`ox_apply_hoisted_gating`]) rather than being rewritten to
+/// `const Name = ...`.
+///
+/// Mirrors upstream's referenced-before-declaration check, and (unlike the TS
+/// implementation) also preserves `FunctionDeclaration` syntax when `const`
+/// would collide with TS overload signatures, a merged `namespace`, sloppy-mode
+/// duplicate `function`/`var`/parameter bindings, or Annex B single-statement
+/// `if (cond) function Name() {}`.
+fn needs_hoisted_gating_declaration(
+    fn_node: &FunctionNode<'_, '_>,
+    fn_scope_id: ScopeId,
+    semantic: &Semantic<'_>,
+) -> bool {
+    let FunctionNode::Function(function) = fn_node else {
+        return false;
+    };
+    if !function.is_function_declaration() {
+        return false;
+    }
+    let Some(id) = &function.id else {
+        return false;
+    };
+    let Some(symbol) = id.symbol_id.get() else {
+        return false;
+    };
+    let scoping = semantic.scoping();
+    let nodes = semantic.nodes();
+
+    if scoping.get_resolved_references(symbol).any(|reference| {
+        nodes.get_node(reference.node_id()).kind().span().start < function.span.start
+    }) {
+        return true;
+    }
+
+    if scoping
+        .symbol_flags(symbol)
+        .intersects(SymbolFlags::ValueModule | SymbolFlags::NamespaceModule)
+    {
+        return true;
+    }
+
+    let conflicting = SymbolFlags::Value | SymbolFlags::NamespaceModule;
+    if scoping
+        .symbol_redeclarations(symbol)
+        .iter()
+        .any(|rd| rd.span != id.span && rd.flags.intersects(conflicting))
+    {
+        return true;
+    }
+
+    matches!(nodes.parent_kind(scoping.get_node_id(fn_scope_id)), AstKind::IfStatement(_))
 }
 
 /// Insert import declarations into the oxc program. Mirrors `add_imports_to_program`
@@ -3562,13 +3667,11 @@ pub fn compile_program<'a, const EMIT: bool>(
                 original_kind: cf.source.original_kind,
                 codegen_fn: cf.codegen_fn,
                 gating,
-                referenced_before_declaration: matches!(&cf.source.fn_node,
-                    FunctionNode::Function(function) if function.is_function_declaration()
-                    && function.id.as_ref().and_then(|id| id.symbol_id.get()).is_some_and(|symbol| {
-                        semantic.scoping().get_resolved_references(symbol).any(|reference| {
-                            semantic.nodes().get_node(reference.node_id()).kind().span().start < function.span.start
-                        })
-                    })),
+                referenced_before_declaration: needs_hoisted_gating_declaration(
+                    &cf.source.fn_node,
+                    cf.source.fn_scope_id,
+                    semantic,
+                ),
             }
         })
         .collect();
