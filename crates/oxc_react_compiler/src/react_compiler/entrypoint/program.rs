@@ -77,6 +77,10 @@ struct CompileSource<'b, 'a> {
     fn_node: FunctionNode<'b, 'a>,
     /// Directive values from the function body (for opt-in/opt-out checks)
     body_directives: Vec<BodyDirective<'a>>,
+    /// Whether `Symbol` is shadowed in the parent scope where an outlined
+    /// function will be inserted (false for original program functions, whose
+    /// own `ScopeResolver` already sees enclosing scopes).
+    is_symbol_shadowed_in_parent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1049,6 +1053,9 @@ fn try_compile_function<'a, const EMIT: bool>(
         }
     }
 
+    let is_symbol_shadowed = source.is_symbol_shadowed_in_parent
+        || scope.is_global_shadowed(source.fn_scope_id, "Symbol");
+
     // Run the compilation pipeline directly on the oxc function node discovered
     // during the program walk.
     pipeline::compile_fn::<EMIT>(
@@ -1059,6 +1066,7 @@ fn try_compile_function<'a, const EMIT: bool>(
         output_mode,
         env_config,
         context,
+        is_symbol_shadowed,
     )
 }
 
@@ -1089,12 +1097,14 @@ fn outlined_function_declaration<'a>(
 
 struct OutlinedNode<'a> {
     outlined: Option<OutlinedFunction<'a>>,
+    is_symbol_shadowed_in_parent: bool,
     children: Vec<usize>,
 }
 
 fn outlined_compile_source<'b, 'a>(
     function: &'b Function<'a>,
     fn_type: ReactFunctionType,
+    is_symbol_shadowed_in_parent: bool,
 ) -> CompileSource<'b, 'a> {
     let span = function.span;
     CompileSource {
@@ -1106,6 +1116,7 @@ fn outlined_compile_source<'b, 'a>(
         fn_type,
         fn_node: FunctionNode::Function(function),
         body_directives: function.body.as_deref().map_or_default(body_directive_values),
+        is_symbol_shadowed_in_parent,
     }
 }
 
@@ -1119,6 +1130,7 @@ fn outlined_compile_source<'b, 'a>(
 fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
     ast: &AstBuilder<'a>,
     compiled_fns: &mut [CompiledFunction<'a, 'b, 'p, 's>],
+    program_scope: &ScopeResolver<'_, '_>,
     source_type: SourceType,
     output_mode: CompilerOutputMode,
     env_config: &EnvironmentConfig,
@@ -1128,10 +1140,27 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
     let mut roots = vec![Vec::new(); compiled_fns.len()];
     let mut queue = Vec::new();
     for (compiled, roots) in compiled_fns.iter_mut().zip(&mut roots) {
+        // Outlined functions from FunctionDeclaration originals are inserted as
+        // siblings in their parent scope; expression/arrow originals are appended
+        // at program scope (upstream facebook/react#38549, `ce9bb34383`).
+        let outlined_parent_scope =
+            if compiled.source.original_kind == OriginalFnKind::FunctionDeclaration {
+                program_scope
+                    .scope_parent(compiled.source.fn_scope_id)
+                    .unwrap_or_else(|| program_scope.program_scope())
+            } else {
+                program_scope.program_scope()
+            };
+        let is_symbol_shadowed_in_parent =
+            program_scope.is_global_shadowed_in_ancestors(outlined_parent_scope, "Symbol");
         for outlined in std::mem::take(&mut compiled.codegen_fn.outlined) {
             let should_compile = outlined.fn_type.is_some();
             let index = nodes.len();
-            nodes.push(OutlinedNode { outlined: Some(outlined), children: Vec::new() });
+            nodes.push(OutlinedNode {
+                outlined: Some(outlined),
+                is_symbol_shadowed_in_parent,
+                children: Vec::new(),
+            });
             roots.push(index);
             if should_compile {
                 queue.push(index);
@@ -1166,8 +1195,9 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
             .zip(&queue)
             .map(|(statement, &index)| {
                 let Statement::FunctionDeclaration(function) = statement else { unreachable!() };
-                let fn_type = nodes[index].outlined.as_ref().unwrap().fn_type.unwrap();
-                outlined_compile_source(function, fn_type)
+                let node = &nodes[index];
+                let fn_type = node.outlined.as_ref().unwrap().fn_type.unwrap();
+                outlined_compile_source(function, fn_type, node.is_symbol_shadowed_in_parent)
             })
             .collect::<Vec<_>>();
         let mut results = Vec::with_capacity(sources.len());
@@ -1199,10 +1229,15 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
                 }
                 Err(result) => return Err(result),
             };
+            let parent_shadowed = nodes[index].is_symbol_shadowed_in_parent;
             for outlined in nested {
                 let should_compile = outlined.fn_type.is_some();
                 let child = nodes.len();
-                nodes.push(OutlinedNode { outlined: Some(outlined), children: Vec::new() });
+                nodes.push(OutlinedNode {
+                    outlined: Some(outlined),
+                    is_symbol_shadowed_in_parent: parent_shadowed,
+                    children: Vec::new(),
+                });
                 nodes[index].children.push(child);
                 if should_compile {
                     next_queue.push(child);
@@ -1451,6 +1486,7 @@ fn try_make_compile_source<'b, 'a>(
         fn_type,
         fn_node,
         body_directives,
+        is_symbol_shadowed_in_parent: false,
     })
 }
 
@@ -3467,6 +3503,7 @@ pub fn compile_program<'a, const EMIT: bool>(
     if let Err(fatal_result) = compile_outlined_functions::<EMIT>(
         &ast,
         &mut compiled_fns,
+        &scope,
         program.source_type,
         output_mode,
         &options.environment,

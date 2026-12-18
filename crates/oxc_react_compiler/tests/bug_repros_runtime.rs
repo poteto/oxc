@@ -409,7 +409,6 @@ export function Component({ items }: { items: string[] }) {
 /// must emit `globalThis.Symbol.for(...)` instead of unqualified `Symbol.for(...)`,
 /// while unshadowed components keep unqualified `Symbol.for(...)`.
 #[test]
-#[should_panic(expected = "shadowed Symbol must emit globalThis.Symbol.for")]
 fn shadowed_symbol_uses_globalthis() {
     let module_shadowed = r#"
 const Symbol = { for: (_s: string) => "FAKE_SENTINEL" };

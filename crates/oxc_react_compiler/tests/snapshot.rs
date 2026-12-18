@@ -516,6 +516,7 @@ fn run_ir_invariants() {
                 "jsx-outlining-separate-nested.js",
                 "jsx-outlining-simple.js",
                 "jsx-outlining-with-non-jsx-children.js",
+                "shadowed-symbol-jsx-outlining.js",
             ],
         },
         AllowlistGroup {
@@ -523,7 +524,11 @@ fn run_ir_invariants() {
             pass: "24b_outlined_fn",
             scope: VerifyFunctionScope::Outlined,
             invariants: &["C1a", "C2d"],
-            fixtures: &["jsx-outlining-hyphenated-attr.js", "jsx-outlining-safe-binding-names.js"],
+            fixtures: &[
+                "jsx-outlining-hyphenated-attr.js",
+                "jsx-outlining-safe-binding-names.js",
+                "shadowed-symbol-jsx-outlining.js",
+            ],
         },
         // Pre-existing `build_reactive_function` bug: emits a labeled break to a
         // non-enclosing label (`E1a`), which `assert_well_formed_break_targets`
@@ -649,6 +654,7 @@ const ALLOWLIST_OUTLINE_JSX_ALL: &[&str] = &[
     "jsx-outlining-separate-nested.js",
     "jsx-outlining-simple.js",
     "jsx-outlining-with-non-jsx-children.js",
+    "shadowed-symbol-jsx-outlining.js",
 ];
 
 #[cfg(feature = "verify_ir")]

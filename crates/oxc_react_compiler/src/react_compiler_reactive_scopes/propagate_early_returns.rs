@@ -202,27 +202,32 @@ fn apply_early_return_to_scope<'a>(
     ));
 
     // Create temporary places for the sentinel initialization
+    let is_symbol_shadowed = env.is_symbol_shadowed;
     let sentinel_temp = create_generated_temporary_place_id(env);
     let symbol_temp = create_generated_temporary_place_id(env);
     let for_temp = create_generated_temporary_place_id(env);
     let arg_temp = create_generated_temporary_place_id(env);
+    let global_temp =
+        if is_symbol_shadowed { create_generated_temporary_place_id(env) } else { symbol_temp };
 
     let alloc = env.allocator;
     let original_instructions = replace(&mut scope_block.instructions, ArenaVec::new_in(&alloc));
 
     scope_block.instructions = ArenaVec::from_iter_in(
         [
-            // LoadGlobal Symbol
+            // LoadGlobal Symbol (or globalThis when Symbol is shadowed)
             ReactiveStatement::Instruction(ReactiveInstruction {
                 id: EvaluationOrder::UNSET,
                 lvalue: Some(Place {
-                    identifier: symbol_temp,
+                    identifier: global_temp,
                     effect: Effect::Unknown,
                     reactive: false,
                     span: None, // GeneratedSource
                 }),
                 value: ReactiveValue::Instruction(InstructionValue::LoadGlobal {
-                    binding: NonLocalBinding::Global { name: Ident::from("Symbol") },
+                    binding: NonLocalBinding::Global {
+                        name: Ident::from(if is_symbol_shadowed { "globalThis" } else { "Symbol" }),
+                    },
                     span: None,
                 }),
                 span: None,
@@ -340,6 +345,33 @@ fn apply_early_return_to_scope<'a>(
         ],
         &alloc,
     );
+    if is_symbol_shadowed {
+        scope_block.instructions.insert(
+            1,
+            ReactiveStatement::Instruction(ReactiveInstruction {
+                id: EvaluationOrder::UNSET,
+                lvalue: Some(Place {
+                    identifier: symbol_temp,
+                    effect: Effect::Unknown,
+                    reactive: false,
+                    span: None, // GeneratedSource
+                }),
+                value: ReactiveValue::Instruction(InstructionValue::PropertyLoad {
+                    object: Place {
+                        identifier: global_temp,
+                        effect: Effect::Unknown,
+                        reactive: false,
+                        span: None, // GeneratedSource
+                    },
+                    property: PropertyLiteral::String(Ident::from("Symbol")),
+                    computed: false,
+                    property_span: None,
+                    span: None,
+                }),
+                span: None,
+            }),
+        );
+    }
 }
 
 // =============================================================================

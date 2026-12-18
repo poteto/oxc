@@ -1052,13 +1052,13 @@ void test("regression (#38546): labeled break from loop inside switch preserves 
   assert.equal(result.kind, "success", JSON.stringify(result));
 });
 
-void test("known HEAD issue (Oxc unported #38549): shadowed Symbol silently drops memoized JSX", async () => {
+void test("regression (#38549): shadowed Symbol preserves memoized JSX via globalThis.Symbol.for", async () => {
   const { source, code } = getCompiled("known-issue-shadowed-symbol.tsx");
   const result = await runSprout(
     evaluatorCode(source, "known-issue-shadowed-symbol.tsx"),
     evaluatorCode(code, "known-issue-shadowed-symbol.tsx"),
   );
-  assertKnownHeadIssue("oxc-shadowed-symbol-sentinel", result, /<div>\|\|1<\/div>/);
+  assert.equal(result.kind, "success", JSON.stringify(result));
 });
 
 void test("StrictMode preserves mounted <Probe> and <CallbackProbe> across double-invoked effects", async () => {

@@ -151,6 +151,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
     mode: CompilerOutputMode,
     env_config: &EnvironmentConfig,
     context: &mut ProgramContext<'a>,
+    is_symbol_shadowed: bool,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
     let mut env = Environment::with_config(ast.allocator(), env_config.clone());
     env.fn_type = fn_type;
@@ -163,6 +164,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
     env.instrument_gating_name = context.instrument_gating_name;
     env.hook_guard_name = context.hook_guard_name;
     env.memo_cache_name = context.memo_cache_name;
+    env.is_symbol_shadowed = is_symbol_shadowed;
     env.seed_uid_known_names(context.known_referenced_names());
 
     #[cfg(any(test, feature = "verify_ir"))]
