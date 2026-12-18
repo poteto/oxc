@@ -1755,7 +1755,17 @@ impl<'a, 'b, 'ast> DiscoveryWalker<'a, 'b, 'ast> {
             }
             Statement::LabeledStatement(node) => self.walk_statement(&node.body),
             Statement::VariableDeclaration(node) => self.walk_variable_declaration(node),
-            Statement::FunctionDeclaration(node) => self.walk_function(node, None),
+            Statement::FunctionDeclaration(node) => {
+                // Unlike the TS implementation, skip non-exported compiler-outlined
+                // `_temp` / `_temp<N>` helper declarations (unless explicitly opted in
+                // via directive) so double-compiling a 0-memo-slot file in `all` mode
+                // or `lint` does not inject `_c(...)` hooks into outlined callbacks or
+                // report component/hook diagnostics on them.
+                if is_compiler_outlined_temp_fn(node, self.opts) {
+                    return;
+                }
+                self.walk_function(node, None);
+            }
             Statement::WithStatement(node) => {
                 self.walk_expression(&node.object);
                 self.walk_statement(&node.body);
@@ -2146,6 +2156,28 @@ impl<'a, 'b, 'ast> DiscoveryWalker<'a, 'b, 'ast> {
             self.walk_expression(expr);
         }
     }
+}
+
+/// Whether `func` is a compiler-outlined anonymous callback helper (`_temp`,
+/// `_temp2`, ...) without an explicit opt-in directive.
+fn is_compiler_outlined_temp_fn(func: &Function<'_>, opts: &PluginOptions) -> bool {
+    let Some(id) = &func.id else {
+        return false;
+    };
+    let name = id.name.as_str();
+    let Some(rest) = name.strip_prefix("_temp") else {
+        return false;
+    };
+    if !rest.is_empty() && !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(body) = &func.body {
+        let directives = body_directive_values(body);
+        if matches!(try_find_directive_enabling_memoization(&directives, opts), Ok(Some(_))) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Find all functions in the program that should be compiled by walking the oxc

@@ -454,7 +454,6 @@ module.exports = Component;
 // Double-compiling a 0-memo-slot component with outlined `_temp`
 // =============================================================================
 #[test]
-#[should_panic(expected = "map: pass 2 must not inject `_c(...)` memo slots into outlined `_temp`")]
 fn zero_slot_outlined_temp_double_compile() {
     let st = SourceType::tsx().with_module(true);
     let opts = PluginOptions {
@@ -514,4 +513,32 @@ function Component() {
 
     let eff2 = compile_and_check(&eff1.code, st, opts);
     assert_clean_compile(&eff2, "effect pass2");
+
+    // 3. Outlined `_temp` containing a nested component (`Infer` mode) must remain idempotent.
+    let nested_src = r"
+export function useA() {
+  useThing((z) => {
+    const Row = (q) => <div>{q.x}{z}</div>;
+    return Row;
+  });
+}
+";
+    let infer_opts =
+        PluginOptions { compilation_mode: CompilationMode::Infer, ..PluginOptions::default() };
+    let n1 = compile_and_check(nested_src, st, infer_opts.clone());
+    assert!(n1.changed, "nested _temp: expected pass 1 rewrite");
+    assert_clean_compile(&n1, "nested _temp pass1");
+    let n2 = compile_and_check(&n1.code, st, infer_opts);
+    assert_clean_compile(&n2, "nested _temp pass2");
+    let n2_slots: u32 = n2.outcomes.iter().filter_map(|o| o.memo_slots).sum();
+    assert_eq!(
+        n2_slots, 0,
+        "nested _temp: pass 2 must not inject `_c(...)` memo slots inside outlined `_temp`:\n{}",
+        n2.code
+    );
+    assert_eq!(
+        n2.code, n1.code,
+        "nested _temp: pass 2 must be byte-for-byte idempotent:\npass1:\n{}\npass2:\n{}",
+        n1.code, n2.code
+    );
 }

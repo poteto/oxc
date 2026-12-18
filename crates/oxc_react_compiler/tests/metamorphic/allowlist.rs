@@ -125,33 +125,4 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
         RelationId::Mr7bAsAny,
         "validate-no-set-state-in-render-uncalled-function-with-mutable-range-is-valid.js",
     ),
-    // =========================================================================
-    // MR4: Filtered double-compilation idempotence (13 entries)
-    // =========================================================================
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp` (0-slot file has no runtime import)
-    (RelationId::Mr4DoubleCompile, "async-factory-bound-unused-parameter.js"),
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "async-factory-destructured-unused-parameter.js"),
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "async-factory-spread-unused-parameter.js"),
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "async-set-deferred-clear.js"),
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp3`
-    (RelationId::Mr4DoubleCompile, "async-sync-wrapper-unused-parameter.js"),
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "constant-prop-colliding-identifier.js"),
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "default-param-with-reorderable-callback.js"),
-    // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "preserve-memo-validation/useCallback-infer-scope-global.ts"),
-    // Pass 2 fails fatally with `Globals` on pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "reassign-global-hook-arg.js"),
-    // Pass 2 fails fatally with `Globals` on pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "reassign-global-return.js"),
-    // Pass 2 injects `_c(3)` hook into pass-1 outlined `_temp` called inside `.map()` loop
-    (RelationId::Mr4DoubleCompile, "repro-mutable-range-extending-into-ternary.js"),
-    // Pass 2 fails fatally with `Immutability` on pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "useEffect-external-mutate.js"),
-    // Pass 2 fails fatally with `Immutability` on pass-1 outlined `_temp`
-    (RelationId::Mr4DoubleCompile, "useEffect-method-call.js"),
 ];
