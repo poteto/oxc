@@ -76,7 +76,6 @@ fn run_source(source: &str, source_type: SourceType, options: PluginOptions) -> 
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "expected compile Hooks diagnostic")]
 fn parenthesized_hook_discovery() {
     let cases = [
         r#"

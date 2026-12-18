@@ -857,6 +857,7 @@ const ALLOWLIST_PRUNE_LABELS_IMPLICIT_BREAK: &[&str] = &[
     "inadvertent-mutability-readonly-lambda.js",
     "infer-compile-hooks-with-multiple-params.js",
     "infer-functions-component-with-hook-call.js",
+    "infer-functions-component-with-parenthesized-hook-call.js",
     "infer-functions-hook-with-hook-call.js",
     "inner-function/nullable-objects/assume-invoked/conditional-call-chain.tsx",
     "inner-function/nullable-objects/assume-invoked/conditional-call.ts",

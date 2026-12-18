@@ -2,8 +2,7 @@
 //!
 //! Every currently-known live `HEAD` bug surfaced by the metamorphic suite is
 //! listed explicitly as `(RelationId, fixture_rel_path)` with a short comment
-//! referencing the bug ID (`A7`, `A11`, `A12`, `A13`, `A14`, `B6`, `D7`, `D8`,
-//! and the 2 pre-existing `Invariant` snapshots narrowed by MR1a).
+//! explaining the underlying compiler limitation.
 //!
 //! The test fails in BOTH directions:
 //! - Any unlisted fixture that diverges fails the test (new regression).
@@ -46,53 +45,6 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     (RelationId::Mr3bParenExpr, "todo-round3_promote_used_temps.js"),
     // `is_reorderable_expression` (`build_hir.rs:6059`) member loop stops on `ParenthesizedExpression` in `switch` case
     (RelationId::Mr3bParenExpr, "ts-enum-inline-switch-case.tsx"),
-    // =========================================================================
-    // MR3b-callee: Redundant parens on call/method callees (22 entries)
-    // =========================================================================
-    // Parenthesized hook callee `(useMemo)(...)` hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "dont-memoize-primitive-function-call-non-escaping-useMemo.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery, silencing `Purity` lint/compile (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "error.invalid-impure-use-memo-capturing-hoisted-function.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "impure-call-in-callback-capturing-hoisted-function.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "infer-compile-hooks-with-multiple-params.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "infer-functions-component-with-hook-call.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "infer-functions-hook-with-hook-call.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "infer-functions-in-parameter-defaults.tsx"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery, silencing `MemoDependencies` (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "keep-manual-memo-missing-deps-rest-props.jsx"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery, silencing `Purity` (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "new-date-in-use-memo-callback.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-in-nested-block.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-in-nested-declaration.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-module-global-dependencies.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-outer-capture-arrow.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-outer-capture-declaration.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-outer-capture-effect-runtime.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-outer-capture-expression.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-outer-capture-object-method.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "outlined-function-outer-capture-render-runtime.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "repro-nested-try-catch-in-usememo.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "valid-setState-in-useEffect-controlled-by-ref-value.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "valid-setState-in-useEffect-via-useEffectEvent-listener.js"),
-    // Parenthesized hook callee hidden from `expr_is_hook` discovery (`program.rs:227`)
-    (RelationId::Mr3bParenCallee, "valid-setState-in-useEffect-via-useEffectEvent-with-ref.js"),
     // =========================================================================
     // MR7b-as-any: Refined TS `as any` casts on pure subexpressions (44 entries)
     // =========================================================================
