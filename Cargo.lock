@@ -2595,6 +2595,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_react_compiler_fuzz"
+version = "0.0.0"
+dependencies = [
+ "cow-utils",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_codegen",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_react_compiler",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+ "oxc_tasks_common",
+ "pico-args",
+ "rand",
+ "rayon",
+ "rustc-hash",
+ "walkdir 3.1.1",
+]
+
+[[package]]
 name = "oxc_regular_expression"
 version = "0.163.0"
 dependencies = [
