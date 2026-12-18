@@ -137,7 +137,7 @@ pub struct HirBuilder<'a, 'b> {
     /// Maps name string -> how many times it has been used (for appending _0, _1, ...).
     used_names: IdentIndexMap<'a, SymbolId>,
     env: &'b mut Environment<'a>,
-    scope: &'b ScopeResolver<'b, 'a>,
+    scope: &'b ScopeResolver<'b>,
     exception_handler_stack: Vec<BlockId>,
     /// Flat instruction table being built up.
     instruction_table: Vec<Instruction<'a>>,
@@ -176,7 +176,7 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         env: &'b mut Environment<'a>,
-        scope: &'b ScopeResolver<'b, 'a>,
+        scope: &'b ScopeResolver<'b>,
         function_scope: ScopeId,
         component_scope: ScopeId,
         context_identifiers: rustc_hash::FxHashSet<SymbolId>,
@@ -240,7 +240,7 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
 
     /// Access the scope resolver.
     /// Returns the 'b reference to avoid conflicts with mutable borrows on self.
-    pub fn scope(&self) -> &'b ScopeResolver<'b, 'a> {
+    pub fn scope(&self) -> &'b ScopeResolver<'b> {
         self.scope
     }
 
@@ -595,7 +595,7 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
         if self.scope.symbol_scope(symbol_id) == self.scope.program_scope() {
             return Ok(None);
         }
-        let name = self.scope.symbol_ident(symbol_id);
+        let name = self.scope.symbol_ident_in(symbol_id, self.env.allocator);
 
         // JSX identifiers do not have semantic references. Resolve the binding
         // explicitly so a local `fbt` reports the earlier Todo diagnostic instead
@@ -824,7 +824,7 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
         let symbol_scope = self.scope.symbol_scope(symbol_id);
         if symbol_scope == self.scope.program_scope() {
             // Module-level binding: check import info
-            Ok(match self.scope.import_data(symbol_id) {
+            Ok(match self.scope.import_data_in(symbol_id, self.env.allocator) {
                 Some(import_info) => match import_info.kind {
                     ImportBindingKind::Default => {
                         VariableBinding::ImportDefault { name, module: import_info.source }

@@ -187,6 +187,85 @@ pub struct Environment<'a> {
     uid_known_names: Option<IdentHashSet<'a>>,
 }
 
+/// High-water cap for retaining a per-worker scratch arena across functions.
+/// Outlier functions that grow the scratch arena past this limit release it
+/// immediately so worker threads never pin multi-megabyte peak allocations.
+const SCRATCH_MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+
+const MAX_RETAINED_IDENT_CAP: usize = 4096;
+const MAX_RETAINED_TYPE_CAP: usize = 4096;
+const MAX_RETAINED_SCOPE_CAP: usize = 1024;
+const MAX_RETAINED_FN_CAP: usize = 256;
+const MAX_RETAINED_OUTLINED_CAP: usize = 64;
+const MAX_RETAINED_SET_CAP: usize = 1024;
+const MAX_RETAINED_DIAG_CAP: usize = 256;
+
+/// Safely clear a `Vec` and rebind its lifetime parameter in place via stdlib's
+/// `InPlaceIterable` specialization, avoiding heap reallocation whenever the
+/// element types share identical size and alignment (same type at another lifetime).
+fn rebind_empty_vec<TFrom, TTo>(mut vec: Vec<TFrom>, max_cap: usize) -> Vec<TTo> {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        return Vec::new();
+    }
+    vec.into_iter().map(|_| unreachable!()).collect()
+}
+
+/// Reusable heap capacities carried across function compilations inside a
+/// [`CompilerWorkspace`]. All lifetime-bearing `Vec`s are stored empty at `'static`
+/// and rebound in place with zero `unsafe`.
+#[derive(Default)]
+pub(crate) struct EnvironmentBuffers {
+    identifiers: Vec<Identifier<'static>>,
+    types: Vec<Type<'static>>,
+    scopes: Vec<ReactiveScope<'static>>,
+    functions: Vec<HirFunction<'static>>,
+    outlined_functions: Vec<OutlinedFunctionEntry<'static>>,
+    hoisted_identifiers: FxHashSet<SymbolId>,
+    promoted_declarations: FxHashSet<DeclarationId>,
+    aliasing_diagnostic_dedup: FxHashMap<AliasingDiagnosticKey, DiagnosticId>,
+    aliasing_diagnostic_instances: IndexVec<DiagnosticInstanceId, OxcDiagnostic>,
+    aliasing_diagnostic_instance_dedup:
+        FxHashMap<AliasingDiagnosticInstanceKey, DiagnosticInstanceId>,
+}
+
+/// Reusable scratch memory for compiling or linting React functions.
+///
+/// Keeps ephemeral HIR and `ReactiveFunction` allocations in a dedicated
+/// resettable scratch [`Allocator`] separate from the caller's AST arena, while
+/// recycling [`Environment`] buffer capacities across functions and files.
+pub(crate) struct CompilerWorkspace {
+    scratch: Allocator,
+    env_buffers: EnvironmentBuffers,
+}
+
+impl Default for CompilerWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompilerWorkspace {
+    pub(crate) fn new() -> Self {
+        Self { scratch: Allocator::default(), env_buffers: EnvironmentBuffers::default() }
+    }
+
+    #[inline]
+    pub(crate) fn split_parts(&mut self) -> (&Allocator, &mut EnvironmentBuffers) {
+        (&self.scratch, &mut self.env_buffers)
+    }
+
+    /// Reset the scratch arena after compiling a function, releasing it if an
+    /// outlier function expanded it past the retention cap.
+    pub fn reset_scratch(&mut self) {
+        if self.scratch.capacity() > SCRATCH_MAX_RETAINED_BYTES {
+            self.scratch = Allocator::default();
+        } else {
+            self.scratch.reset();
+        }
+    }
+}
+
 /// An outlined function entry, stored on Environment during compilation.
 /// Corresponds to TS `{ fn: HIRFunction, type: ReactFunctionType | null }`.
 #[derive(Debug)]
@@ -202,11 +281,13 @@ impl<'a> GetAllocator<'a> for Environment<'a> {
 }
 
 impl<'a> Environment<'a> {
-    /// Create a new Environment with the given configuration.
-    ///
-    /// Initializes the shape and global registries, registers custom hooks,
-    /// and sets up the module type cache.
-    pub fn with_config(allocator: &'a Allocator, config: EnvironmentConfig) -> Self {
+    /// Create a new Environment backed by `allocator`, reusing heap capacities
+    /// from `buffers`.
+    pub(crate) fn with_config_and_buffers(
+        allocator: &'a Allocator,
+        config: EnvironmentConfig,
+        buffers: &mut EnvironmentBuffers,
+    ) -> Self {
         let mut shapes = ShapeRegistry::with_base(globals::base_shapes(), allocator);
         let mut global_registry = GlobalRegistry::with_base(globals::base_globals());
 
@@ -249,14 +330,30 @@ impl<'a> Environment<'a> {
             next_block_id_counter: 0,
             next_scope_id_counter: 0,
             next_mutable_range_id_counter: 0,
-            identifiers: IndexVec::new(),
-            types: IndexVec::new(),
-            scopes: IndexVec::new(),
-            functions: IndexVec::new(),
+            identifiers: IndexVec::from_vec(rebind_empty_vec(
+                take(&mut buffers.identifiers),
+                MAX_RETAINED_IDENT_CAP,
+            )),
+            types: IndexVec::from_vec(rebind_empty_vec(
+                take(&mut buffers.types),
+                MAX_RETAINED_TYPE_CAP,
+            )),
+            scopes: IndexVec::from_vec(rebind_empty_vec(
+                take(&mut buffers.scopes),
+                MAX_RETAINED_SCOPE_CAP,
+            )),
+            functions: IndexVec::from_vec(rebind_empty_vec(
+                take(&mut buffers.functions),
+                MAX_RETAINED_FN_CAP,
+            )),
             errors: Diagnostics::new(),
-            aliasing_diagnostic_dedup: RefCell::new(FxHashMap::default()),
-            aliasing_diagnostic_instances: RefCell::new(IndexVec::new()),
-            aliasing_diagnostic_instance_dedup: RefCell::new(FxHashMap::default()),
+            aliasing_diagnostic_dedup: RefCell::new(take(&mut buffers.aliasing_diagnostic_dedup)),
+            aliasing_diagnostic_instances: RefCell::new(take(
+                &mut buffers.aliasing_diagnostic_instances,
+            )),
+            aliasing_diagnostic_instance_dedup: RefCell::new(take(
+                &mut buffers.aliasing_diagnostic_instance_dedup,
+            )),
             skip_compilation_reason: None,
             fn_type: ReactFunctionType::Other,
             output_mode: OutputMode::Client,
@@ -266,8 +363,8 @@ impl<'a> Environment<'a> {
             hook_guard_name: None,
             memo_cache_name: None,
             renames: FxHashMap::default(),
-            hoisted_identifiers: FxHashSet::default(),
-            promoted_declarations: FxHashSet::default(),
+            hoisted_identifiers: take(&mut buffers.hoisted_identifiers),
+            promoted_declarations: take(&mut buffers.promoted_declarations),
             validate_preserve_existing_memoization_guarantees: config
                 .validate_preserve_existing_memoization_guarantees,
             validate_no_set_state_in_render: config.validate_no_set_state_in_render,
@@ -279,10 +376,63 @@ impl<'a> Environment<'a> {
             module_type_errors: IdentHashMap::default(),
             default_nonmutating_hook: None,
             default_mutating_hook: None,
-            outlined_functions: Vec::new(),
+            outlined_functions: rebind_empty_vec(
+                take(&mut buffers.outlined_functions),
+                MAX_RETAINED_OUTLINED_CAP,
+            ),
             uid_known_names: None,
             config,
         }
+    }
+
+    /// Clear and return reusable heap allocations back into `buffers` before
+    /// dropping the environment and resetting the scratch arena.
+    pub(crate) fn recycle_buffers(self, buffers: &mut EnvironmentBuffers) {
+        buffers.identifiers = rebind_empty_vec(self.identifiers.raw, MAX_RETAINED_IDENT_CAP);
+        buffers.types = rebind_empty_vec(self.types.raw, MAX_RETAINED_TYPE_CAP);
+        buffers.scopes = rebind_empty_vec(self.scopes.raw, MAX_RETAINED_SCOPE_CAP);
+        buffers.functions = rebind_empty_vec(self.functions.raw, MAX_RETAINED_FN_CAP);
+        buffers.outlined_functions =
+            rebind_empty_vec(self.outlined_functions, MAX_RETAINED_OUTLINED_CAP);
+
+        let mut hoisted = self.hoisted_identifiers;
+        hoisted.clear();
+        buffers.hoisted_identifiers =
+            if hoisted.capacity() <= MAX_RETAINED_SET_CAP { hoisted } else { FxHashSet::default() };
+
+        let mut promoted = self.promoted_declarations;
+        promoted.clear();
+        buffers.promoted_declarations = if promoted.capacity() <= MAX_RETAINED_SET_CAP {
+            promoted
+        } else {
+            FxHashSet::default()
+        };
+
+        let mut diag_dedup = self.aliasing_diagnostic_dedup.into_inner();
+        diag_dedup.clear();
+        buffers.aliasing_diagnostic_dedup = if diag_dedup.capacity() <= MAX_RETAINED_DIAG_CAP {
+            diag_dedup
+        } else {
+            FxHashMap::default()
+        };
+
+        let mut diag_instances = self.aliasing_diagnostic_instances.into_inner();
+        diag_instances.clear();
+        buffers.aliasing_diagnostic_instances =
+            if diag_instances.raw.capacity() <= MAX_RETAINED_DIAG_CAP {
+                diag_instances
+            } else {
+                IndexVec::new()
+            };
+
+        let mut diag_inst_dedup = self.aliasing_diagnostic_instance_dedup.into_inner();
+        diag_inst_dedup.clear();
+        buffers.aliasing_diagnostic_instance_dedup =
+            if diag_inst_dedup.capacity() <= MAX_RETAINED_DIAG_CAP {
+                diag_inst_dedup
+            } else {
+                FxHashMap::default()
+            };
     }
 
     pub fn next_block_id(&mut self) -> BlockId {

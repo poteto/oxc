@@ -51,7 +51,7 @@ struct BindingInfo {
 }
 
 struct ContextIdentifierVisitor<'a> {
-    scope: &'a ScopeResolver<'a, 'a>,
+    scope: &'a ScopeResolver<'a>,
     /// The active scope stack. Initialized with the function-being-compiled's
     /// scope and pushed/popped for every scope-creating node, mirroring the
     /// original `AstWalker`.
@@ -435,7 +435,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
 
 /// Whether `target` is a simple assignment to a `const` binding.
 fn logical_assignment_target_is_const(
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
     current_scope: ScopeId,
     target: &AssignmentTarget<'_>,
 ) -> bool {
@@ -461,7 +461,7 @@ fn logical_assignment_target_is_const(
 /// Check if a binding declared at `binding_scope` is captured by a function at `function_scope`.
 /// Returns true if the binding is declared above the function (in the parent scope or higher).
 fn is_captured_by_function(
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
     binding_scope: ScopeId,
     function_scope: ScopeId,
 ) -> bool {
@@ -481,7 +481,7 @@ fn is_captured_by_function(
 /// This is the Rust equivalent of the TypeScript `FindContextIdentifiers` pass.
 pub fn find_context_identifiers(
     func: &FunctionNode<'_, '_>,
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
     identifier_spans: &crate::react_compiler_lowering::identifier_loc_index::IdentifierLocIndex,
 ) -> Result<FxHashSet<SymbolId>, OxcDiagnostic> {
     let func_scope = func.scope_id().unwrap_or_else(|| scope.program_scope());

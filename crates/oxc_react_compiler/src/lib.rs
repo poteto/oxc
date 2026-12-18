@@ -19,6 +19,7 @@ use crate::react_compiler::entrypoint::imports::{
     get_react_compiler_runtime_module, has_memo_cache_function_import, validate_restricted_imports,
 };
 use crate::react_compiler::entrypoint::program::compile_program;
+use crate::react_compiler_hir::environment::CompilerWorkspace;
 
 pub use crate::diagnostics::{ErrorCategory, LintDiagnostic};
 pub use crate::react_compiler::entrypoint::compile_result::{
@@ -85,7 +86,7 @@ pub fn compile<'a>(
     allocator: &'a Allocator,
     options: PluginOptions,
 ) -> CompileResult<'a> {
-    run_compiler::<true>(program, semantic, allocator, options, None)
+    run_compiler::<true>(program, semantic, allocator, options, None, None)
 }
 
 /// Compile and append an outcome for each original function that was considered.
@@ -97,7 +98,7 @@ pub fn compile_with_outcomes<'a>(
     outcomes: &mut Vec<FunctionCompilationOutcome>,
 ) -> CompileResult<'a> {
     let start = outcomes.len();
-    let result = run_compiler::<true>(program, semantic, allocator, options, Some(outcomes));
+    let result = run_compiler::<true>(program, semantic, allocator, options, None, Some(outcomes));
     if matches!(result, CompileResult::Fatal { .. }) {
         for outcome in &mut outcomes[start..] {
             if outcome.kind == FunctionCompilationOutcomeKind::Compiled {
@@ -115,6 +116,7 @@ fn run_compiler<'a, const EMIT: bool>(
     semantic: &Semantic<'_>,
     allocator: &'a Allocator,
     options: PluginOptions,
+    workspace: Option<&mut CompilerWorkspace>,
     outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
 ) -> CompileResult<'a> {
     // Check for existing runtime imports (file already compiled).
@@ -135,7 +137,7 @@ fn run_compiler<'a, const EMIT: bool>(
         };
     }
 
-    compile_program::<EMIT>(allocator, semantic, program, options, outcomes)
+    compile_program::<EMIT>(allocator, semantic, program, options, workspace, outcomes)
 }
 
 /// Lint a pre-parsed program — like [`compile`] but read-only: it collects
@@ -149,11 +151,20 @@ pub fn lint<'a>(
     allocator: &'a Allocator,
     options: PluginOptions,
 ) -> LintResult {
-    let mut options = options;
+    lint_impl(program, semantic, allocator, options, None)
+}
+
+fn lint_impl<'a>(
+    program: &Program<'a>,
+    semantic: &Semantic<'_>,
+    allocator: &'a Allocator,
+    mut options: PluginOptions,
+    workspace: Option<&mut CompilerWorkspace>,
+) -> LintResult {
     options.no_emit = true;
 
     let (diagnostics, fatal) =
-        match run_compiler::<false>(program, semantic, allocator, options, None) {
+        match run_compiler::<false>(program, semantic, allocator, options, workspace, None) {
             CompileResult::Success { diagnostics, .. } => (diagnostics, false),
             CompileResult::Fatal { diagnostics } => (diagnostics, true),
         };

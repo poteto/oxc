@@ -22,6 +22,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::diagnostics::{self, should_panic, with_fallback_label};
 use crate::react_compiler_hir::ReactFunctionType;
+use crate::react_compiler_hir::environment::CompilerWorkspace;
 use crate::react_compiler_hir::environment_config::EnvironmentConfig;
 use crate::react_compiler_lowering::FunctionNode;
 use crate::scope::ScopeResolver;
@@ -1033,13 +1034,15 @@ fn handle_error<'a>(
 ///
 /// Returns `CodegenFunction` on success or the failed attempt's diagnostics.
 /// Debug log entries are accumulated on `context.debug_logs`.
+#[allow(clippy::too_many_arguments)]
 fn try_compile_function<'a, const EMIT: bool>(
     ast: &AstBuilder<'a>,
     source: &CompileSource<'_, 'a>,
-    scope: &ScopeResolver<'_, 'a>,
+    scope: &ScopeResolver<'_>,
     output_mode: CompilerOutputMode,
     env_config: &EnvironmentConfig,
     context: &mut ProgramContext<'a>,
+    workspace: &mut CompilerWorkspace,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
     // Check for suppressions that affect this function before entering the pipeline.
     if let (Some(start), Some(end)) = (source.fn_start, source.fn_end) {
@@ -1059,6 +1062,7 @@ fn try_compile_function<'a, const EMIT: bool>(
         output_mode,
         env_config,
         context,
+        workspace,
     )
 }
 
@@ -1115,7 +1119,7 @@ fn outlined_compile_source<'b, 'a>(
 /// generation is represented by one temporary program and one shared semantic build. The small
 /// node forest records where newly outlined functions were inserted so it can be flattened back
 /// into the codegen results after the queue is empty.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
     ast: &AstBuilder<'a>,
     compiled_fns: &mut [CompiledFunction<'a, 'b, 'p, 's>],
@@ -1123,6 +1127,7 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
     output_mode: CompilerOutputMode,
     env_config: &EnvironmentConfig,
     context: &mut ProgramContext<'a>,
+    workspace: &mut CompilerWorkspace,
 ) -> Result<(), CompileResult<'a>> {
     let mut nodes = Vec::new();
     let mut roots = vec![Vec::new(); compiled_fns.len()];
@@ -1159,7 +1164,7 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
             break 'queue;
         }
         let semantic = semantic_ret.semantic;
-        let scope = ScopeResolver::new(&semantic, ast.allocator());
+        let scope = ScopeResolver::new(&semantic);
         let sources = program
             .body
             .iter()
@@ -1179,6 +1184,7 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
                 output_mode,
                 env_config,
                 context,
+                workspace,
                 None,
             ));
         }
@@ -1228,14 +1234,15 @@ fn compile_outlined_functions<'a, 'b, 'p, 's, const EMIT: bool>(
 /// Returns `Ok(Some(codegen_fn))` when the function was compiled and should be applied,
 /// `Ok(None)` when the function was skipped or lint-only,
 /// or `Err(CompileResult)` if a fatal error should short-circuit the program.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn process_fn<'a, const EMIT: bool>(
     ast: &AstBuilder<'a>,
     source: &CompileSource<'_, 'a>,
-    scope: &ScopeResolver<'_, 'a>,
+    scope: &ScopeResolver<'_>,
     output_mode: CompilerOutputMode,
     env_config: &EnvironmentConfig,
     context: &mut ProgramContext<'a>,
+    workspace: &mut CompilerWorkspace,
     mut outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
 ) -> Result<Option<CodegenFunction<'a>>, CompileResult<'a>> {
     let diagnostic_span = Some(source.fn_node.diagnostic_span());
@@ -1294,8 +1301,15 @@ fn process_fn<'a, const EMIT: bool>(
     };
 
     // Attempt compilation
-    let compile_result =
-        try_compile_function::<EMIT>(ast, source, scope, output_mode, env_config, context);
+    let compile_result = try_compile_function::<EMIT>(
+        ast,
+        source,
+        scope,
+        output_mode,
+        env_config,
+        context,
+        workspace,
+    );
 
     match compile_result {
         Err(err) => {
@@ -3331,7 +3345,8 @@ pub fn compile_program<'a, const EMIT: bool>(
     semantic: &Semantic<'_>,
     program: &Program<'a>,
     options: PluginOptions,
-    mut outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
+    workspace: Option<&mut CompilerWorkspace>,
+    outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
 ) -> CompileResult<'a> {
     // Find all functions to compile. An empty queue means no work, so return
     // before all the setup below, which only compilation needs. The pre-check
@@ -3344,6 +3359,40 @@ pub fn compile_program<'a, const EMIT: bool>(
         return CompileResult::Success { output: None, diagnostics: Diagnostics::new() };
     }
 
+    if let Some(workspace) = workspace {
+        compile_program_with_queue::<EMIT>(
+            allocator, semantic, program, options, queue, workspace, outcomes,
+        )
+    } else {
+        thread_local! {
+            static WORKSPACE: std::cell::RefCell<CompilerWorkspace> =
+                std::cell::RefCell::new(CompilerWorkspace::new());
+        }
+        WORKSPACE.with(|cell| {
+            if let Ok(mut ws) = cell.try_borrow_mut() {
+                compile_program_with_queue::<EMIT>(
+                    allocator, semantic, program, options, queue, &mut ws, outcomes,
+                )
+            } else {
+                let mut ws = CompilerWorkspace::new();
+                compile_program_with_queue::<EMIT>(
+                    allocator, semantic, program, options, queue, &mut ws, outcomes,
+                )
+            }
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_program_with_queue<'a, const EMIT: bool>(
+    allocator: &'a Allocator,
+    semantic: &Semantic<'_>,
+    program: &Program<'a>,
+    options: PluginOptions,
+    queue: Vec<CompileSource<'_, 'a>>,
+    workspace: &mut CompilerWorkspace,
+    mut outcomes: Option<&mut Vec<FunctionCompilationOutcome>>,
+) -> CompileResult<'a> {
     // Compute output mode once, up front
     let output_mode = CompilerOutputMode::from_opts(&options);
 
@@ -3389,7 +3438,7 @@ pub fn compile_program<'a, const EMIT: bool>(
     // The codegen back-end builds oxc nodes directly via this `AstBuilder`; `scope`
     // is a read-through view over `Semantic` for binding/reference lookups.
     let ast = AstBuilder::from_program(allocator, program);
-    let scope = ScopeResolver::new(semantic, allocator);
+    let scope = ScopeResolver::new(semantic);
 
     if EMIT {
         // Seed UID collision detection with every binding in the file. Lint
@@ -3446,6 +3495,7 @@ pub fn compile_program<'a, const EMIT: bool>(
             output_mode,
             &options.environment,
             &mut context,
+            workspace,
             outcomes.as_deref_mut(),
         ) {
             Ok(Some(codegen_fn)) => {
@@ -3471,6 +3521,7 @@ pub fn compile_program<'a, const EMIT: bool>(
         output_mode,
         &options.environment,
         &mut context,
+        workspace,
     ) {
         return fatal_result;
     }

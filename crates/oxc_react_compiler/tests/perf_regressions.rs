@@ -421,7 +421,6 @@ fn perf_multi_component_linear_lowering_scaling() {
 }
 
 #[test]
-#[should_panic(expected = "lint() wasted")]
 fn perf_lint_zero_caller_ast_arena_waste() {
     let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::tsx().with_module(true);

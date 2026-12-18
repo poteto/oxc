@@ -107,10 +107,9 @@ pub enum ImportBindingKind {
 /// `ScopeInfo` copy. Scope and symbol identity comes from the semantic ID
 /// cells on the AST (`scope_id`/`symbol_id`/`reference_id`); everything else
 /// is derived from `Scoping` on demand.
-pub struct ScopeResolver<'s, 'a> {
+pub struct ScopeResolver<'s> {
     scoping: &'s Scoping,
     nodes: &'s AstNodes<'s>,
-    allocator: &'a Allocator,
     /// All Function-kind scopes, in scope-tree order.
     function_scopes: Vec<ScopeId>,
     /// `(start, end)` source windows of Function-kind scopes, used by the
@@ -125,8 +124,8 @@ pub struct ScopeResolver<'s, 'a> {
     scopes_by_start: Vec<(u32, u32, usize, ScopeId)>,
 }
 
-impl<'s, 'a> ScopeResolver<'s, 'a> {
-    pub fn new<'ast>(semantic: &'s Semantic<'ast>, allocator: &'a Allocator) -> Self {
+impl<'s> ScopeResolver<'s> {
+    pub fn new<'ast>(semantic: &'s Semantic<'ast>) -> Self {
         let scoping = semantic.scoping();
         // `AstNodes` is covariant in its lifetime; shrink the AST references to
         // the `Semantic` borrow so the resolver needs no third lifetime.
@@ -135,7 +134,6 @@ impl<'s, 'a> ScopeResolver<'s, 'a> {
         let mut resolver = Self {
             scoping,
             nodes,
-            allocator,
             function_scopes: Vec::new(),
             function_scope_ranges: Vec::new(),
             scopes_by_start: Vec::new(),
@@ -228,11 +226,11 @@ impl<'s, 'a> ScopeResolver<'s, 'a> {
         self.scoping().symbol_span(symbol_id)
     }
 
-    /// The symbol's name as an arena-lifetime `Ident`, copied into the arena.
+    /// The symbol's name as an arena-lifetime `Ident`, copied into `allocator`.
     /// The name in `Scoping` lives in the `Semantic` borrow, not the arena, so
     /// a copy decouples the compiled output from that borrow.
-    pub fn symbol_ident(&self, symbol_id: SymbolId) -> Ident<'a> {
-        Ident::from_str_in(self.symbol_name(symbol_id), &self.allocator)
+    pub fn symbol_ident_in<'a>(&self, symbol_id: SymbolId, allocator: &'a Allocator) -> Ident<'a> {
+        Ident::from_str_in(self.symbol_name(symbol_id), &allocator)
     }
 
     /// The scope a symbol is declared in.
@@ -367,14 +365,18 @@ impl<'s, 'a> ScopeResolver<'s, 'a> {
         find_binding_identifier(decl_node.kind(), self.symbol_name(symbol_id))
     }
 
-    /// For import bindings: the source module and import details.
-    pub fn import_data(&self, symbol_id: SymbolId) -> Option<ImportBindingData<'a>> {
+    /// For import bindings: the source module and import details, allocated in `allocator`.
+    pub fn import_data_in<'a>(
+        &self,
+        symbol_id: SymbolId,
+        allocator: &'a Allocator,
+    ) -> Option<ImportBindingData<'a>> {
         let decl_node = self.nodes.get_node(self.scoping.symbol_declaration(symbol_id));
         match decl_node.kind() {
             AstKind::ImportDefaultSpecifier(_) => {
                 let import_decl = self.find_import_declaration(decl_node.id())?;
                 Some(ImportBindingData {
-                    source: Str::from_str_in(import_decl.source.value.as_str()?, &self.allocator),
+                    source: Str::from_str_in(import_decl.source.value.as_str()?, &allocator),
                     kind: ImportBindingKind::Default,
                     imported: None,
                 })
@@ -382,7 +384,7 @@ impl<'s, 'a> ScopeResolver<'s, 'a> {
             AstKind::ImportNamespaceSpecifier(_) => {
                 let import_decl = self.find_import_declaration(decl_node.id())?;
                 Some(ImportBindingData {
-                    source: Str::from_str_in(import_decl.source.value.as_str()?, &self.allocator),
+                    source: Str::from_str_in(import_decl.source.value.as_str()?, &allocator),
                     kind: ImportBindingKind::Namespace,
                     imported: None,
                 })
@@ -391,9 +393,9 @@ impl<'s, 'a> ScopeResolver<'s, 'a> {
                 let import_decl = self.find_import_declaration(decl_node.id())?;
                 let imported_name = spec.imported.name().as_str();
                 Some(ImportBindingData {
-                    source: Str::from_str_in(import_decl.source.value.as_str()?, &self.allocator),
+                    source: Str::from_str_in(import_decl.source.value.as_str()?, &allocator),
                     kind: ImportBindingKind::Named,
-                    imported: Some(Ident::from_str_in(imported_name, &self.allocator)),
+                    imported: Some(Ident::from_str_in(imported_name, &allocator)),
                 })
             }
             _ => None,

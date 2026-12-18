@@ -31,7 +31,7 @@ use crate::react_compiler_lowering::identifier_loc_index::IdentifierLocIndex;
 use crate::react_compiler_lowering::identifier_loc_index::build_identifier_loc_index;
 
 fn validate_ts_this_parameter(
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
     function_scope: ScopeId,
 ) -> Result<(), OxcDiagnostic> {
     let Some(symbol_id) = scope.get_binding(function_scope, "this") else {
@@ -43,12 +43,12 @@ fn validate_ts_this_parameter(
     Ok(())
 }
 
-fn is_class_scope_descendant(scope: &ScopeResolver<'_, '_>, scope_id: ScopeId) -> bool {
+fn is_class_scope_descendant(scope: &ScopeResolver<'_>, scope_id: ScopeId) -> bool {
     scope.ancestors(scope_id).skip(1).any(|s| scope.scope_kind(s) == ScopeKind::Class)
 }
 
 fn validate_ts_this_parameters_within(
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
     function_scope: ScopeId,
 ) -> Result<(), OxcDiagnostic> {
     for scope_id in scope.function_scopes() {
@@ -157,7 +157,7 @@ fn statement_end(stmt: &oxc::Statement) -> Option<u32> {
 fn resolve_declared_binding(
     id: &oxc::BindingIdentifier,
     scope_id: ScopeId,
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
 ) -> Option<SymbolId> {
     id.symbol_id.get().or_else(|| scope.get_binding(scope_id, id.name.as_str()))
 }
@@ -166,7 +166,7 @@ fn resolve_declared_binding(
 fn collect_binding_names_from_pattern(
     pattern: &oxc::BindingPattern,
     scope_id: ScopeId,
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
     out: &mut FxHashSet<SymbolId>,
 ) {
     pattern.bound_names(&mut |id| {
@@ -285,7 +285,7 @@ fn lower_block_statement_inner<'a>(
         .map(|sid| {
             (
                 sid,
-                scope.symbol_ident(sid),
+                scope.symbol_ident_in(sid, builder.environment().allocator),
                 scope.binding_kind(sid),
                 scope.decl_kind(sid),
                 scope.declaration_ident(sid).map(|id| id.span.start),
@@ -530,7 +530,7 @@ type LowerInnerResult<'a> = Result<
 /// Receives a `FunctionNode` (discovered by the entrypoint) and lowers it to HIR.
 pub fn lower<'a>(
     func: &FunctionNode<'_, 'a>,
-    scope: &ScopeResolver<'_, 'a>,
+    scope: &ScopeResolver<'_>,
     env: &mut Environment<'a>,
 ) -> Result<HirFunction<'a>, OxcDiagnostic> {
     // Extract params, body, generator, is_async, span, scope_id, and the AST function's own id
@@ -631,7 +631,7 @@ fn lower_inner<'a>(
     generator: bool,
     is_async: bool,
     span: Span,
-    scope: &ScopeResolver<'_, 'a>,
+    scope: &ScopeResolver<'_>,
     env: &mut Environment<'a>,
     parent_bindings: Option<FxIndexMap<SymbolId, IdentifierId>>,
     parent_used_names: Option<IdentIndexMap<'a, SymbolId>>,
@@ -662,7 +662,8 @@ fn lower_inner<'a>(
     // Build context places from the captured refs
     let mut context = ArenaVec::new_in(&alloc);
     for (&symbol_id, ctx_span) in &context_map {
-        let identifier = builder.resolve_binding(scope.symbol_ident(symbol_id), symbol_id)?;
+        let identifier =
+            builder.resolve_binding(scope.symbol_ident_in(symbol_id, alloc), symbol_id)?;
         context.push(Place {
             identifier,
             effect: Effect::Unknown,
@@ -3591,7 +3592,7 @@ fn lower_function_for_object_method<'a>(
 }
 
 fn gather_captured_context(
-    scope: &ScopeResolver<'_, '_>,
+    scope: &ScopeResolver<'_>,
     function_scope: ScopeId,
     component_scope: ScopeId,
     identifier_spans: &IdentifierLocIndex,
@@ -3676,11 +3677,7 @@ fn gather_captured_context(
     sorted.into_iter().map(|(sid, (_, span))| (sid, span)).collect()
 }
 
-fn capture_scopes(
-    scope: &ScopeResolver<'_, '_>,
-    from: ScopeId,
-    to: ScopeId,
-) -> FxIndexSet<ScopeId> {
+fn capture_scopes(scope: &ScopeResolver<'_>, from: ScopeId, to: ScopeId) -> FxIndexSet<ScopeId> {
     let mut result = FxIndexSet::default();
     let mut current = Some(from);
     while let Some(scope_id) = current {
@@ -3693,13 +3690,13 @@ fn capture_scopes(
     result
 }
 
-struct TSEnumCaptureVisitor<'b, 'a> {
-    scope: &'b ScopeResolver<'b, 'a>,
+struct TSEnumCaptureVisitor<'b> {
+    scope: &'b ScopeResolver<'b>,
     captured_scopes: FxIndexSet<ScopeId>,
     found: bool,
 }
 
-impl<'a> Visit<'a> for TSEnumCaptureVisitor<'_, 'a> {
+impl<'a> Visit<'a> for TSEnumCaptureVisitor<'_> {
     fn visit_identifier_reference(&mut self, ident: &oxc::IdentifierReference<'a>) {
         if self.found {
             return;
