@@ -126,7 +126,7 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
         "validate-no-set-state-in-render-uncalled-function-with-mutable-range-is-valid.js",
     ),
     // =========================================================================
-    // MR4: Filtered double-compilation idempotence (14 entries — 1 D7 + 13 D8)
+    // MR4: Filtered double-compilation idempotence (13 entries)
     // =========================================================================
     // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp` (0-slot file has no runtime import)
     (RelationId::Mr4DoubleCompile, "async-factory-bound-unused-parameter.js"),
@@ -150,8 +150,6 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     (RelationId::Mr4DoubleCompile, "reassign-global-return.js"),
     // Pass 2 injects `_c(3)` hook into pass-1 outlined `_temp` called inside `.map()` loop
     (RelationId::Mr4DoubleCompile, "repro-mutable-range-extending-into-ternary.js"),
-    // CJS `const { c: _c } = require("react/compiler-runtime")` missed by `has_memo_cache_function_import`, injecting conditional `_c(2)`
-    (RelationId::Mr4DoubleCompile, "script-source-type.js"),
     // Pass 2 fails fatally with `Immutability` on pass-1 outlined `_temp`
     (RelationId::Mr4DoubleCompile, "useEffect-external-mutate.js"),
     // Pass 2 fails fatally with `Immutability` on pass-1 outlined `_temp`

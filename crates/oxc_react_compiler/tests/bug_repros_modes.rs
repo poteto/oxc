@@ -423,7 +423,6 @@ export function Component<T = string>({ fn = id<T> }: { fn?: (x: T) => T }) {
 // Double-compiling a CommonJS (`@script`) component with `require` is idempotent
 // =============================================================================
 #[test]
-#[should_panic(expected = "pass 2 must skip already-compiled CJS file")]
 fn cjs_require_double_compile_is_idempotent() {
     let source = r#"
 const React = require("react");
