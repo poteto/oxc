@@ -945,6 +945,7 @@ const ALLOWLIST_PRUNE_LABELS_IMPLICIT_BREAK: &[&str] = &[
     "prune-scopes-whose-deps-invalidate-jsx.js",
     "prune-scopes-whose-deps-invalidate-new.js",
     "prune-scopes-whose-deps-invalidate-object.js",
+    "prune-scopes-whose-deps-invalidate-typecast.tsx",
     "prune-scopes-whose-deps-may-invalidate-array.js",
     "reactive-control-dependency-phi-setState-type.js",
     "reactive-ref-param.tsx",

@@ -159,7 +159,6 @@ function Component(props) {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "expected always-invalidating scope behind `as any`")]
 fn typecast_always_invalidating_scope() {
     let source = r#"
 import { useState } from "react";

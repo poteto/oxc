@@ -92,7 +92,12 @@ impl<'a, 'e> ReactiveFunctionTransform<'a> for Transform<'a, 'e> {
                     self.unmemoized_values.insert(store_lvalue.place.identifier);
                 }
             }
-            ReactiveValue::Instruction(InstructionValue::LoadLocal { place, .. }) => {
+            // Unlike the TS implementation, propagate through TypeCastExpression
+            // because TS casts are erased at runtime and preserve allocation identity.
+            ReactiveValue::Instruction(
+                InstructionValue::LoadLocal { place, .. }
+                | InstructionValue::TypeCastExpression { value: place, .. },
+            ) => {
                 if let Some(lv) = lvalue {
                     if self.always_invalidating_values.contains(&place.identifier) {
                         self.always_invalidating_values.insert(lv.identifier);

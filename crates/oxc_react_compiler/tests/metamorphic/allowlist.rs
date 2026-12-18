@@ -40,7 +40,7 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     // Parenthesized subexpression (`preserve_parens`): `lower_member_expression_impl` (`build_hir.rs:1043`) omits `.without_parentheses()` on `x[(0)]`
     (RelationId::Mr3bParenExpr, "preserve-memo-validation/useMemo-dep-array-literal-access.ts"),
     // =========================================================================
-    // MR7b-as-any: Refined TS `as any` casts on pure subexpressions (44 entries)
+    // MR7b-as-any: Refined TS `as any` casts on pure subexpressions (38 entries)
     // =========================================================================
     // `TypeCastExpression` breaks reactive scope merging (1 -> 2 slots)
     (RelationId::Mr7bAsAny, "alias-nested-member-path.js"),
@@ -99,16 +99,6 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     (RelationId::Mr7bAsAny, "no-alias-callback-conditional-use-does-not-return-closure.js"),
     // `TypeCastExpression` breaks reactive scope merging (1 -> 2 slots)
     (RelationId::Mr7bAsAny, "object-expression-captures-function-with-global-mutation.js"),
-    // `prune_always_invalidating_scopes.rs:68` ignores `TypeCastExpression`, emitting dead `_c(2)` cache
-    (
-        RelationId::Mr7bAsAny,
-        "preserve-memo-validation/error.false-positive-useMemo-dropped-infer-always-invalidating.ts",
-    ),
-    // `prune_always_invalidating_scopes.rs:68` ignores `TypeCastExpression`, emitting dead `_c(2)` cache
-    (
-        RelationId::Mr7bAsAny,
-        "preserve-memo-validation/error.todo-useCallback-captures-invalidating-value.ts",
-    ),
     // `TypeCastExpression` breaks reactive scope merging (6 -> 7 slots)
     (
         RelationId::Mr7bAsAny,
@@ -116,12 +106,6 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     ),
     // `TypeCastExpression` breaks reactive scope merging (3 -> 5 slots)
     (RelationId::Mr7bAsAny, "prop-capturing-function-1.js"),
-    // `prune_always_invalidating_scopes.rs:68` ignores `TypeCastExpression`, emitting dead `_c(2)` cache (0 -> 2 slots)
-    (RelationId::Mr7bAsAny, "prune-scopes-whose-deps-invalidate-array.js"),
-    // `prune_always_invalidating_scopes.rs:68` ignores `TypeCastExpression`, emitting dead `_c(2)` cache (0 -> 2 slots)
-    (RelationId::Mr7bAsAny, "prune-scopes-whose-deps-invalidate-new.js"),
-    // `prune_always_invalidating_scopes.rs:68` ignores `TypeCastExpression`, emitting dead `_c(2)` cache (0 -> 2 slots)
-    (RelationId::Mr7bAsAny, "prune-scopes-whose-deps-invalidate-object.js"),
     // `TypeCastExpression` breaks reactive scope merging (10 -> 12 slots)
     (RelationId::Mr7bAsAny, "reduce-reactive-deps/context-var-granular-dep.js"),
     // `TypeCastExpression` breaks reactive scope merging (2 -> 4 slots)
@@ -132,8 +116,6 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     (RelationId::Mr7bAsAny, "repro-context-var-reassign-no-scope.js"),
     // `TypeCastExpression` breaks reactive scope merging (1 -> 2 slots)
     (RelationId::Mr7bAsAny, "ssa-property.js"),
-    // `prune_always_invalidating_scopes.rs:68` ignores `TypeCastExpression`, emitting dead `_c(2)` cache (0 -> 2 slots)
-    (RelationId::Mr7bAsAny, "unmemoized-nonreactive-dependency-is-pruned-as-dependency.js"),
     // `TypeCastExpression` breaks reactive scope merging (6 -> 8 slots)
     (RelationId::Mr7bAsAny, "update-expression-context-identifier-in-map.js"),
     // `TypeCastExpression` breaks reactive scope merging (2 -> 4 slots)
