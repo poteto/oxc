@@ -236,7 +236,6 @@ fn gen_deep_binary(depth: usize) -> String {
 }
 
 #[test]
-#[ignore = "expected-fail before deep-nesting stack-overflow fix"]
 fn deep_nesting_survives_2mib_stack() {
     let cases: Vec<(&str, String)> = vec![
         ("deep_if_600", gen_deep_if(600)),

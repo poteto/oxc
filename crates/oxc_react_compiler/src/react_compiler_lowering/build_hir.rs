@@ -569,6 +569,8 @@ pub fn lower<'a>(
 
     let scope_id = func.scope_id().unwrap_or_else(|| scope.program_scope());
 
+    check_nesting_depth(params, &body)?;
+
     validate_ts_this_parameters_within(scope, scope_id)?;
 
     // Build identifier location index from the AST (replaces serialized referenceLocs/jsxReferencePositions)
@@ -979,6 +981,463 @@ fn lower_member_expression<'a>(
 /// and memory in the chain length. Longer chains come from generated code; the
 /// function is left as written, as Babel does once its stack runs out.
 const MAX_MEMBER_CHAIN_LENGTH: usize = 500;
+
+/// Maximum AST statement/expression nesting depth lowered by the compiler.
+/// Pathologically nested control flow, ternaries, JSX, or binary expressions
+/// can overflow a 2 MiB thread stack in AST/CFG/codegen passes or trigger
+/// quadratic blowups; bail out cleanly with a `Todo`, mirroring
+/// [`MAX_MEMBER_CHAIN_LENGTH`].
+const MAX_NESTING_DEPTH: usize = 256;
+
+/// Iteratively verify that `params` and `body` do not exceed
+/// [`MAX_NESTING_DEPTH`], using an explicit worklist (`O(1)` call stack) so
+/// pathological inputs bail out before recursive passes run. Contiguous
+/// member/optional chains are traversed iteratively without counting each link
+/// against `MAX_NESTING_DEPTH` because [`MAX_MEMBER_CHAIN_LENGTH`] bounds them
+/// separately.
+fn check_nesting_depth<'a>(
+    params: &oxc::FormalParameters<'a>,
+    body: &FunctionBody<'_, 'a>,
+) -> Result<(), OxcDiagnostic> {
+    enum Work<'b, 'a> {
+        Stmt(&'b oxc::Statement<'a>, usize),
+        BlockBody(&'b [oxc::Statement<'a>], usize),
+        Expr(&'b oxc::Expression<'a>, usize),
+        JsxElement(&'b oxc::JSXElement<'a>, usize),
+        JsxFragment(&'b oxc::JSXFragment<'a>, usize),
+        JsxChild(&'b oxc::JSXChild<'a>, usize),
+    }
+
+    fn push_stmt_or_block<'b, 'a>(
+        work: &mut Vec<Work<'b, 'a>>,
+        stmt: &'b oxc::Statement<'a>,
+        depth: usize,
+    ) {
+        if let oxc::Statement::BlockStatement(block) = stmt {
+            work.push(Work::BlockBody(&block.body, depth));
+        } else {
+            work.push(Work::Stmt(stmt, depth));
+        }
+    }
+
+    fn push_args<'b, 'a>(
+        work: &mut Vec<Work<'b, 'a>>,
+        args: &'b [oxc::Argument<'a>],
+        depth: usize,
+    ) {
+        for arg in args {
+            match arg {
+                oxc::Argument::SpreadElement(s) => work.push(Work::Expr(&s.argument, depth)),
+                other => work.push(Work::Expr(other.to_expression(), depth)),
+            }
+        }
+    }
+
+    fn push_params<'b, 'a>(
+        work: &mut Vec<Work<'b, 'a>>,
+        params: &'b oxc::FormalParameters<'a>,
+        depth: usize,
+    ) {
+        for param in &params.items {
+            if let Some(init) = &param.initializer {
+                work.push(Work::Expr(init, depth));
+            }
+        }
+    }
+
+    let mut work: Vec<Work<'_, 'a>> = Vec::new();
+    push_params(&mut work, params, 1);
+    match body {
+        FunctionBody::Block(block) => work.push(Work::BlockBody(&block.statements, 0)),
+        FunctionBody::Expression(expr) => work.push(Work::Expr(expr, 0)),
+    }
+
+    while let Some(item) = work.pop() {
+        match item {
+            Work::BlockBody(stmts, depth) => {
+                for stmt in stmts {
+                    work.push(Work::Stmt(stmt, depth));
+                }
+            }
+            Work::Stmt(stmt, depth) => {
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(diagnostics::todo_nesting_depth_too_deep(
+                        stmt.span(),
+                        MAX_NESTING_DEPTH,
+                    ));
+                }
+                match stmt {
+                    oxc::Statement::BlockStatement(b) => {
+                        work.push(Work::BlockBody(&b.body, depth + 1));
+                    }
+                    oxc::Statement::IfStatement(s) => {
+                        work.push(Work::Expr(&s.test, depth + 1));
+                        push_stmt_or_block(&mut work, &s.consequent, depth + 1);
+                        if let Some(alt) = &s.alternate {
+                            push_stmt_or_block(&mut work, alt, depth + 1);
+                        }
+                    }
+                    oxc::Statement::TryStatement(s) => {
+                        work.push(Work::BlockBody(&s.block.body, depth + 1));
+                        if let Some(handler) = &s.handler {
+                            work.push(Work::BlockBody(&handler.body.body, depth + 1));
+                        }
+                        if let Some(finalizer) = &s.finalizer {
+                            work.push(Work::BlockBody(&finalizer.body, depth + 1));
+                        }
+                    }
+                    oxc::Statement::WhileStatement(s) => {
+                        work.push(Work::Expr(&s.test, depth + 1));
+                        push_stmt_or_block(&mut work, &s.body, depth + 1);
+                    }
+                    oxc::Statement::DoWhileStatement(s) => {
+                        work.push(Work::Expr(&s.test, depth + 1));
+                        push_stmt_or_block(&mut work, &s.body, depth + 1);
+                    }
+                    oxc::Statement::ForStatement(s) => {
+                        if let Some(init) = &s.init {
+                            match init {
+                                oxc::ForStatementInit::VariableDeclaration(decl) => {
+                                    for d in &decl.declarations {
+                                        if let Some(e) = &d.init {
+                                            work.push(Work::Expr(e, depth + 1));
+                                        }
+                                    }
+                                }
+                                other => {
+                                    if let Some(e) = other.as_expression() {
+                                        work.push(Work::Expr(e, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(test) = &s.test {
+                            work.push(Work::Expr(test, depth + 1));
+                        }
+                        if let Some(update) = &s.update {
+                            work.push(Work::Expr(update, depth + 1));
+                        }
+                        push_stmt_or_block(&mut work, &s.body, depth + 1);
+                    }
+                    oxc::Statement::ForInStatement(s) => {
+                        work.push(Work::Expr(&s.right, depth + 1));
+                        push_stmt_or_block(&mut work, &s.body, depth + 1);
+                    }
+                    oxc::Statement::ForOfStatement(s) => {
+                        work.push(Work::Expr(&s.right, depth + 1));
+                        push_stmt_or_block(&mut work, &s.body, depth + 1);
+                    }
+                    oxc::Statement::SwitchStatement(s) => {
+                        work.push(Work::Expr(&s.discriminant, depth + 1));
+                        for case in &s.cases {
+                            if let Some(test) = &case.test {
+                                work.push(Work::Expr(test, depth + 1));
+                            }
+                            work.push(Work::BlockBody(&case.consequent, depth + 1));
+                        }
+                    }
+                    oxc::Statement::LabeledStatement(s) => {
+                        push_stmt_or_block(&mut work, &s.body, depth + 1);
+                    }
+                    oxc::Statement::WithStatement(s) => {
+                        work.push(Work::Expr(&s.object, depth + 1));
+                        push_stmt_or_block(&mut work, &s.body, depth + 1);
+                    }
+                    oxc::Statement::ExpressionStatement(s) => {
+                        work.push(Work::Expr(&s.expression, depth));
+                    }
+                    oxc::Statement::ReturnStatement(s) => {
+                        if let Some(arg) = &s.argument {
+                            work.push(Work::Expr(arg, depth));
+                        }
+                    }
+                    oxc::Statement::ThrowStatement(s) => {
+                        work.push(Work::Expr(&s.argument, depth));
+                    }
+                    oxc::Statement::VariableDeclaration(decl) => {
+                        for d in &decl.declarations {
+                            if let Some(init) = &d.init {
+                                work.push(Work::Expr(init, depth));
+                            }
+                        }
+                    }
+                    oxc::Statement::FunctionDeclaration(f) => {
+                        push_params(&mut work, &f.params, depth + 1);
+                        if let Some(b) = &f.body {
+                            work.push(Work::BlockBody(&b.statements, depth + 1));
+                        }
+                    }
+                    oxc::Statement::ClassDeclaration(c) => {
+                        if let Some(heritage) = &c.heritage {
+                            work.push(Work::Expr(&heritage.expression, depth + 1));
+                        }
+                        for el in &c.body.body {
+                            match el {
+                                oxc::ClassElement::MethodDefinition(m) => {
+                                    push_params(&mut work, &m.value.params, depth + 1);
+                                    if let Some(b) = &m.value.body {
+                                        work.push(Work::BlockBody(&b.statements, depth + 1));
+                                    }
+                                }
+                                oxc::ClassElement::PropertyDefinition(p) => {
+                                    if let Some(v) = &p.value {
+                                        work.push(Work::Expr(v, depth + 1));
+                                    }
+                                }
+                                oxc::ClassElement::StaticBlock(sb) => {
+                                    work.push(Work::BlockBody(&sb.body, depth + 1));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Work::Expr(expr, depth) => {
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(diagnostics::todo_nesting_depth_too_deep(
+                        expr.span(),
+                        MAX_NESTING_DEPTH,
+                    ));
+                }
+                match expr {
+                    oxc::Expression::BinaryExpression(b) => {
+                        work.push(Work::Expr(&b.left, depth + 1));
+                        work.push(Work::Expr(&b.right, depth + 1));
+                    }
+                    oxc::Expression::LogicalExpression(l) => {
+                        work.push(Work::Expr(&l.left, depth + 1));
+                        work.push(Work::Expr(&l.right, depth + 1));
+                    }
+                    oxc::Expression::ConditionalExpression(c) => {
+                        work.push(Work::Expr(&c.test, depth + 1));
+                        work.push(Work::Expr(&c.consequent, depth + 1));
+                        work.push(Work::Expr(&c.alternate, depth + 1));
+                    }
+                    oxc::Expression::JSXElement(el) => {
+                        work.push(Work::JsxElement(el, depth));
+                    }
+                    oxc::Expression::JSXFragment(frag) => {
+                        work.push(Work::JsxFragment(frag, depth));
+                    }
+                    oxc::Expression::StaticMemberExpression(_)
+                    | oxc::Expression::ComputedMemberExpression(_)
+                    | oxc::Expression::PrivateFieldExpression(_) => {
+                        // Walk member spines iteratively without inflating depth;
+                        // `MAX_MEMBER_CHAIN_LENGTH` enforces the 500-link cap.
+                        let mut cur = expr;
+                        while let Some(m) = cur.as_member_expression() {
+                            if let oxc::MemberExpression::ComputedMemberExpression(cm) = m {
+                                work.push(Work::Expr(&cm.expression, depth + 1));
+                            }
+                            cur = m.object();
+                        }
+                        work.push(Work::Expr(cur, depth + 1));
+                    }
+                    oxc::Expression::ChainExpression(chain) => {
+                        let mut cur: Option<&oxc::Expression<'a>> = match &chain.expression {
+                            oxc::ChainElement::CallExpression(c) => {
+                                push_args(&mut work, &c.arguments, depth + 1);
+                                Some(&c.callee)
+                            }
+                            oxc::ChainElement::TSNonNullExpression(t) => Some(&t.expression),
+                            oxc::ChainElement::StaticMemberExpression(m) => Some(&m.object),
+                            oxc::ChainElement::ComputedMemberExpression(m) => {
+                                work.push(Work::Expr(&m.expression, depth + 1));
+                                Some(&m.object)
+                            }
+                            oxc::ChainElement::PrivateFieldExpression(p) => Some(&p.object),
+                        };
+                        while let Some(e) = cur {
+                            cur = match e {
+                                oxc::Expression::CallExpression(c) => {
+                                    push_args(&mut work, &c.arguments, depth + 1);
+                                    Some(&c.callee)
+                                }
+                                oxc::Expression::StaticMemberExpression(m) => Some(&m.object),
+                                oxc::Expression::ComputedMemberExpression(m) => {
+                                    work.push(Work::Expr(&m.expression, depth + 1));
+                                    Some(&m.object)
+                                }
+                                oxc::Expression::PrivateFieldExpression(p) => Some(&p.object),
+                                oxc::Expression::TSNonNullExpression(t) => Some(&t.expression),
+                                other => {
+                                    work.push(Work::Expr(other, depth + 1));
+                                    None
+                                }
+                            };
+                        }
+                    }
+                    oxc::Expression::CallExpression(c) => {
+                        work.push(Work::Expr(&c.callee, depth + 1));
+                        push_args(&mut work, &c.arguments, depth + 1);
+                    }
+                    oxc::Expression::NewExpression(n) => {
+                        work.push(Work::Expr(&n.callee, depth + 1));
+                        push_args(&mut work, &n.arguments, depth + 1);
+                    }
+                    oxc::Expression::UnaryExpression(u) => {
+                        work.push(Work::Expr(&u.argument, depth + 1));
+                    }
+                    oxc::Expression::AwaitExpression(a) => {
+                        work.push(Work::Expr(&a.argument, depth + 1));
+                    }
+                    oxc::Expression::YieldExpression(y) => {
+                        if let Some(arg) = &y.argument {
+                            work.push(Work::Expr(arg, depth + 1));
+                        }
+                    }
+                    oxc::Expression::AssignmentExpression(a) => {
+                        work.push(Work::Expr(&a.right, depth + 1));
+                    }
+                    oxc::Expression::SequenceExpression(seq) => {
+                        for e in &seq.expressions {
+                            work.push(Work::Expr(e, depth + 1));
+                        }
+                    }
+                    oxc::Expression::ArrayExpression(arr) => {
+                        for el in &arr.elements {
+                            match el {
+                                oxc::ArrayExpressionElement::SpreadElement(s) => {
+                                    work.push(Work::Expr(&s.argument, depth + 1));
+                                }
+                                oxc::ArrayExpressionElement::Elision(_) => {}
+                                other => {
+                                    work.push(Work::Expr(other.to_expression(), depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    oxc::Expression::ObjectExpression(obj) => {
+                        for prop in &obj.properties {
+                            match prop {
+                                oxc::ObjectPropertyKind::MethodProperty(m) => {
+                                    if let Some(k) = m.key.as_expression() {
+                                        work.push(Work::Expr(k, depth + 1));
+                                    }
+                                    push_params(&mut work, &m.value.params, depth + 1);
+                                    if let Some(b) = &m.value.body {
+                                        work.push(Work::BlockBody(&b.statements, depth + 1));
+                                    }
+                                }
+                                oxc::ObjectPropertyKind::ObjectProperty(p) => {
+                                    if let Some(k) = p.key.as_expression() {
+                                        work.push(Work::Expr(k, depth + 1));
+                                    }
+                                    work.push(Work::Expr(&p.value, depth + 1));
+                                }
+                                oxc::ObjectPropertyKind::SpreadProperty(s) => {
+                                    work.push(Work::Expr(&s.argument, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    oxc::Expression::TemplateLiteral(t) => {
+                        for e in &t.expressions {
+                            work.push(Work::Expr(e, depth + 1));
+                        }
+                    }
+                    oxc::Expression::TaggedTemplateExpression(t) => {
+                        work.push(Work::Expr(&t.tag, depth + 1));
+                        for e in &t.quasi.expressions {
+                            work.push(Work::Expr(e, depth + 1));
+                        }
+                    }
+                    oxc::Expression::ParenthesizedExpression(p) => {
+                        work.push(Work::Expr(&p.expression, depth + 1));
+                    }
+                    oxc::Expression::TSAsExpression(t) => {
+                        work.push(Work::Expr(&t.expression, depth + 1));
+                    }
+                    oxc::Expression::TSSatisfiesExpression(t) => {
+                        work.push(Work::Expr(&t.expression, depth + 1));
+                    }
+                    oxc::Expression::TSNonNullExpression(t) => {
+                        work.push(Work::Expr(&t.expression, depth + 1));
+                    }
+                    oxc::Expression::TSTypeAssertion(t) => {
+                        work.push(Work::Expr(&t.expression, depth + 1));
+                    }
+                    oxc::Expression::TSInstantiationExpression(t) => {
+                        work.push(Work::Expr(&t.expression, depth + 1));
+                    }
+                    oxc::Expression::ArrowFunctionExpression(f) => {
+                        push_params(&mut work, &f.params, depth + 1);
+                        if let Some(e) = f.get_expression() {
+                            work.push(Work::Expr(e, depth + 1));
+                        } else if let Some(b) = f.get_function_body() {
+                            work.push(Work::BlockBody(&b.statements, depth + 1));
+                        }
+                    }
+                    oxc::Expression::FunctionExpression(f) => {
+                        push_params(&mut work, &f.params, depth + 1);
+                        if let Some(b) = &f.body {
+                            work.push(Work::BlockBody(&b.statements, depth + 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Work::JsxElement(el, depth) => {
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(diagnostics::todo_nesting_depth_too_deep(
+                        el.span,
+                        MAX_NESTING_DEPTH,
+                    ));
+                }
+                for attr in &el.opening_element.attributes {
+                    match attr {
+                        oxc::JSXAttributeItem::SpreadAttribute(s) => {
+                            work.push(Work::Expr(&s.argument, depth + 1));
+                        }
+                        oxc::JSXAttributeItem::Attribute(a) => match &a.value {
+                            Some(oxc::JSXAttributeValue::ExpressionContainer(c)) => {
+                                if let Some(e) = c.expression.as_expression() {
+                                    work.push(Work::Expr(e, depth + 1));
+                                }
+                            }
+                            Some(oxc::JSXAttributeValue::Element(e)) => {
+                                work.push(Work::JsxElement(e, depth + 1));
+                            }
+                            Some(oxc::JSXAttributeValue::Fragment(f)) => {
+                                work.push(Work::JsxFragment(f, depth + 1));
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                for child in &el.children {
+                    work.push(Work::JsxChild(child, depth + 1));
+                }
+            }
+            Work::JsxFragment(frag, depth) => {
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(diagnostics::todo_nesting_depth_too_deep(
+                        frag.span,
+                        MAX_NESTING_DEPTH,
+                    ));
+                }
+                for child in &frag.children {
+                    work.push(Work::JsxChild(child, depth + 1));
+                }
+            }
+            Work::JsxChild(child, depth) => match child {
+                oxc::JSXChild::Element(el) => work.push(Work::JsxElement(el, depth)),
+                oxc::JSXChild::Fragment(frag) => work.push(Work::JsxFragment(frag, depth)),
+                oxc::JSXChild::ExpressionContainer(c) => {
+                    if let Some(e) = c.expression.as_expression() {
+                        work.push(Work::Expr(e, depth));
+                    }
+                }
+                oxc::JSXChild::Spread(s) => work.push(Work::Expr(&s.expression, depth)),
+                oxc::JSXChild::Text(_) => {}
+            },
+        }
+    }
+
+    Ok(())
+}
 
 /// Lower the object of `member` to a temporary. A member chain `a.b.c` is
 /// walked iteratively rather than recursing once per member, so long
@@ -3915,12 +4374,7 @@ fn lower_expression<'a>(
             ),
             span: Some(regexp.span),
         }),
-        oxc::Expression::BinaryExpression(bin) => {
-            let span = Some(bin.span);
-            let left = lower_expression_to_temporary(builder, &bin.left)?;
-            let right = lower_expression_to_temporary(builder, &bin.right)?;
-            Ok(InstructionValue::BinaryExpression { operator: bin.operator, left, right, span })
-        }
+        oxc::Expression::BinaryExpression(bin) => lower_binary_expression(builder, bin),
         oxc::Expression::UnaryExpression(unary) => {
             let span = Some(unary.span);
             match unary.operator {
@@ -4074,80 +4528,7 @@ fn lower_expression<'a>(
                 Ok(InstructionValue::CallExpression { callee, args, span })
             }
         }
-        oxc::Expression::ConditionalExpression(cond) => {
-            let span = Some(cond.span);
-            let continuation_block = builder.reserve(builder.current_block_kind());
-            let continuation_id = continuation_block.id;
-            let test_block = builder.reserve(BlockKind::Value);
-            let test_block_id = test_block.id;
-            let place = build_temporary_place(builder, span);
-
-            // Block for the consequent (test is truthy)
-            let consequent_ast_span = Some(cond.consequent.span());
-            let consequent_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
-                let consequent = lower_expression_to_temporary(builder, &cond.consequent)?;
-                lower_value_to_temporary(
-                    builder,
-                    InstructionValue::StoreLocal {
-                        lvalue: LValue { kind: InstructionKind::Const, place },
-                        value: consequent,
-                        span,
-                    },
-                )?;
-                Ok(Terminal::Goto {
-                    block: continuation_id,
-                    variant: GotoVariant::Break,
-                    id: EvaluationOrder::UNSET,
-                    span: consequent_ast_span,
-                })
-            });
-
-            // Block for the alternate (test is falsy)
-            let alternate_ast_span = Some(cond.alternate.span());
-            let alternate_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
-                let alternate = lower_expression_to_temporary(builder, &cond.alternate)?;
-                lower_value_to_temporary(
-                    builder,
-                    InstructionValue::StoreLocal {
-                        lvalue: LValue { kind: InstructionKind::Const, place },
-                        value: alternate,
-                        span,
-                    },
-                )?;
-                Ok(Terminal::Goto {
-                    block: continuation_id,
-                    variant: GotoVariant::Break,
-                    id: EvaluationOrder::UNSET,
-                    span: alternate_ast_span,
-                })
-            });
-
-            builder.terminate_with_continuation(
-                Terminal::Ternary {
-                    test: test_block_id,
-                    fallthrough: continuation_id,
-                    id: EvaluationOrder::UNSET,
-                    span,
-                },
-                test_block,
-            );
-
-            // Now in test block: lower test expression
-            let test_place = lower_expression_to_temporary(builder, &cond.test)?;
-            builder.terminate_with_continuation(
-                Terminal::Branch {
-                    test: test_place,
-                    consequent: consequent_block?,
-                    alternate: alternate_block?,
-                    fallthrough: continuation_id,
-                    id: EvaluationOrder::UNSET,
-                    span,
-                },
-                continuation_block,
-            );
-
-            Ok(InstructionValue::LoadLocal { place, span: place.span })
-        }
+        oxc::Expression::ConditionalExpression(cond) => lower_conditional_expression(builder, cond),
         oxc::Expression::SequenceExpression(seq) => {
             let span = Some(seq.span);
 
@@ -5123,6 +5504,207 @@ fn lower_logical_assignment_expression<'a>(
     Ok(InstructionValue::LoadLocal { place, span: place.span })
 }
 
+/// Iteratively lower a binary expression tree (`a + b + c + ...` or
+/// `a + (b + (c + ...))`) without recursing on the Rust call stack.
+fn lower_binary_expression<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    root: &oxc::BinaryExpression<'a>,
+) -> Result<InstructionValue<'a>, OxcDiagnostic> {
+    enum BinaryWork<'b, 'a> {
+        Expr(&'b oxc::Expression<'a>),
+        Build { operator: BinaryOperator, span: Option<Span>, is_root: bool },
+    }
+
+    let mut work = vec![
+        BinaryWork::Build { operator: root.operator, span: Some(root.span), is_root: true },
+        BinaryWork::Expr(&root.right),
+        BinaryWork::Expr(&root.left),
+    ];
+    let mut values: Vec<Place> = Vec::new();
+
+    while let Some(item) = work.pop() {
+        match item {
+            BinaryWork::Expr(expr) => {
+                if let oxc::Expression::BinaryExpression(bin) = expr.without_parentheses() {
+                    work.push(BinaryWork::Build {
+                        operator: bin.operator,
+                        span: Some(bin.span),
+                        is_root: false,
+                    });
+                    work.push(BinaryWork::Expr(&bin.right));
+                    work.push(BinaryWork::Expr(&bin.left));
+                } else {
+                    values.push(lower_expression_to_temporary(builder, expr)?);
+                }
+            }
+            BinaryWork::Build { operator, span, is_root } => {
+                let right = values.pop().unwrap();
+                let left = values.pop().unwrap();
+                let value = InstructionValue::BinaryExpression { operator, left, right, span };
+                if is_root {
+                    return Ok(value);
+                }
+                values.push(lower_value_to_temporary(builder, value)?);
+            }
+        }
+    }
+    unreachable!("root BinaryWork::Build always returns")
+}
+
+/// Iteratively lower nested ternary (`ConditionalExpression`) chains without
+/// recursing on the Rust call stack, preserving exact `Place` and `BlockId`
+/// allocation order.
+fn lower_conditional_expression<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    root: &oxc::ConditionalExpression<'a>,
+) -> Result<InstructionValue<'a>, OxcDiagnostic> {
+    enum CondPhase {
+        Consequent { prev_current: WipBlock, consequent_id: BlockId },
+        Alternate { prev_current: WipBlock, consequent_id: BlockId, alternate_id: BlockId },
+        Test { consequent_id: BlockId, alternate_id: BlockId },
+    }
+
+    struct CondFrame<'b, 'a> {
+        cond: &'b oxc::ConditionalExpression<'a>,
+        span: Option<Span>,
+        place: Place,
+        continuation_block: WipBlock,
+        test_block: Option<WipBlock>,
+        phase: CondPhase,
+    }
+
+    fn push_cond_frame<'b, 'a>(
+        builder: &mut HirBuilder<'a, '_>,
+        cond: &'b oxc::ConditionalExpression<'a>,
+        frames: &mut Vec<CondFrame<'b, 'a>>,
+    ) {
+        let span = Some(cond.span);
+        let continuation_block = builder.reserve(builder.current_block_kind());
+        let test_block = builder.reserve(BlockKind::Value);
+        let place = build_temporary_place(builder, span);
+
+        let cons_wip = builder.reserve(BlockKind::Value);
+        let consequent_id = cons_wip.id;
+        let prev_current = builder.swap_current(cons_wip);
+        frames.push(CondFrame {
+            cond,
+            span,
+            place,
+            continuation_block,
+            test_block: Some(test_block),
+            phase: CondPhase::Consequent { prev_current, consequent_id },
+        });
+    }
+
+    let mut frames: Vec<CondFrame<'_, 'a>> = Vec::new();
+    push_cond_frame(builder, root, &mut frames);
+    let mut pending_expr: Option<&oxc::Expression<'a>> = Some(&root.consequent);
+    let mut yielded_place: Option<Place> = None;
+
+    loop {
+        if let Some(expr) = pending_expr.take() {
+            if let oxc::Expression::ConditionalExpression(inner) = expr.without_parentheses() {
+                push_cond_frame(builder, inner, &mut frames);
+                pending_expr = Some(&inner.consequent);
+            } else {
+                yielded_place = Some(lower_expression_to_temporary(builder, expr)?);
+            }
+            continue;
+        }
+
+        let value_place = yielded_place.take().expect("expected lowered place");
+        let mut frame = frames.pop().expect("expected active CondFrame");
+        let continuation_id = frame.continuation_block.id;
+
+        match frame.phase {
+            CondPhase::Consequent { prev_current, consequent_id } => {
+                lower_value_to_temporary(
+                    builder,
+                    InstructionValue::StoreLocal {
+                        lvalue: LValue { kind: InstructionKind::Const, place: frame.place },
+                        value: value_place,
+                        span: frame.span,
+                    },
+                )?;
+                builder.finish_entered_block(
+                    prev_current,
+                    Terminal::Goto {
+                        block: continuation_id,
+                        variant: GotoVariant::Break,
+                        id: EvaluationOrder::UNSET,
+                        span: Some(frame.cond.consequent.span()),
+                    },
+                );
+
+                let alt_wip = builder.reserve(BlockKind::Value);
+                let alternate_id = alt_wip.id;
+                let alt_prev = builder.swap_current(alt_wip);
+                let alt_expr = &frame.cond.alternate;
+                frame.phase =
+                    CondPhase::Alternate { prev_current: alt_prev, consequent_id, alternate_id };
+                frames.push(frame);
+                pending_expr = Some(alt_expr);
+            }
+            CondPhase::Alternate { prev_current, consequent_id, alternate_id } => {
+                lower_value_to_temporary(
+                    builder,
+                    InstructionValue::StoreLocal {
+                        lvalue: LValue { kind: InstructionKind::Const, place: frame.place },
+                        value: value_place,
+                        span: frame.span,
+                    },
+                )?;
+                builder.finish_entered_block(
+                    prev_current,
+                    Terminal::Goto {
+                        block: continuation_id,
+                        variant: GotoVariant::Break,
+                        id: EvaluationOrder::UNSET,
+                        span: Some(frame.cond.alternate.span()),
+                    },
+                );
+
+                let test_block = frame.test_block.take().unwrap();
+                let test_block_id = test_block.id;
+                builder.terminate_with_continuation(
+                    Terminal::Ternary {
+                        test: test_block_id,
+                        fallthrough: continuation_id,
+                        id: EvaluationOrder::UNSET,
+                        span: frame.span,
+                    },
+                    test_block,
+                );
+
+                let test_expr = &frame.cond.test;
+                frame.phase = CondPhase::Test { consequent_id, alternate_id };
+                frames.push(frame);
+                pending_expr = Some(test_expr);
+            }
+            CondPhase::Test { consequent_id, alternate_id } => {
+                builder.terminate_with_continuation(
+                    Terminal::Branch {
+                        test: value_place,
+                        consequent: consequent_id,
+                        alternate: alternate_id,
+                        fallthrough: continuation_id,
+                        id: EvaluationOrder::UNSET,
+                        span: frame.span,
+                    },
+                    frame.continuation_block,
+                );
+                if frames.is_empty() {
+                    return Ok(InstructionValue::LoadLocal {
+                        place: frame.place,
+                        span: frame.place.span,
+                    });
+                }
+                yielded_place = Some(frame.place);
+            }
+        }
+    }
+}
+
 /// Lower a JSX element expression. Faithful translation of the original Babel
 /// `Expression::JSXElement` arm, adapted to oxc's JSX shapes.
 ///
@@ -5134,184 +5716,7 @@ fn lower_jsx_element_expr<'a>(
     builder: &mut HirBuilder<'a, '_>,
     jsx_element: &oxc::JSXElement<'a>,
 ) -> Result<InstructionValue<'a>, OxcDiagnostic> {
-    let span = Some(jsx_element.span);
-    let opening_span = Some(jsx_element.opening_element.span);
-    let opening_name_span = Some(jsx_element.opening_element.name.span());
-    let closing_span = jsx_element.closing_element.as_ref().map(|c| c.span);
-    let closing_name_span = jsx_element.closing_element.as_ref().map(|c| c.name.span());
-
-    // Lower the tag name
-    let tag = lower_jsx_element_name(builder, &jsx_element.opening_element.name)?;
-
-    // Lower attributes (props)
-    let alloc = builder.environment().allocator;
-    let mut props = ArenaVec::new_in(&alloc);
-    for attr_item in &jsx_element.opening_element.attributes {
-        match attr_item {
-            oxc::JSXAttributeItem::SpreadAttribute(spread) => {
-                let argument = lower_expression_to_temporary(builder, &spread.argument)?;
-                props.push(JsxAttribute::SpreadAttribute { argument, span: Some(spread.span) });
-            }
-            oxc::JSXAttributeItem::Attribute(attr) => {
-                // Get the attribute name
-                let prop_name = match &attr.name {
-                    oxc::JSXAttributeName::Identifier(id) => Ident::from(id.name.as_str()),
-                    oxc::JSXAttributeName::NamespacedName(ns) => format_ident!(
-                        builder.environment().allocator,
-                        "{}:{}",
-                        ns.namespace.name,
-                        ns.name.name
-                    ),
-                };
-
-                // Get the attribute value
-                let value = match &attr.value {
-                    Some(oxc::JSXAttributeValue::StringLiteral(s)) => {
-                        let str_span = Some(s.span);
-                        let decoded = match s.value.as_str() {
-                            Some(value) => {
-                                decode_jsx_entities(value, builder.environment().allocator)
-                            }
-                            // The value already holds lone surrogates.
-                            // JSX source text cannot, so it did not come from entity syntax.
-                            None => s.value,
-                        };
-                        lower_value_to_temporary(
-                            builder,
-                            InstructionValue::Primitive {
-                                value: PrimitiveValue::String(decoded),
-                                span: str_span,
-                            },
-                        )?
-                    }
-                    Some(oxc::JSXAttributeValue::ExpressionContainer(container)) => {
-                        match &container.expression {
-                            oxc::JSXExpression::EmptyExpression(_) => {
-                                // Empty expression container - skip this attribute
-                                continue;
-                            }
-                            other => {
-                                let expr = other
-                                    .as_expression()
-                                    .expect("non-empty JSX expression is an expression");
-                                lower_expression_to_temporary(builder, expr)?
-                            }
-                        }
-                    }
-                    Some(oxc::JSXAttributeValue::Element(el)) => {
-                        let val = lower_jsx_element_expr(builder, el)?;
-                        lower_value_to_temporary(builder, val)?
-                    }
-                    Some(oxc::JSXAttributeValue::Fragment(frag)) => {
-                        let val = lower_jsx_fragment_expr(builder, frag)?;
-                        lower_value_to_temporary(builder, val)?
-                    }
-                    None => {
-                        // No value means boolean true (e.g., <div disabled />)
-                        let attr_span = Some(attr.span);
-                        lower_value_to_temporary(
-                            builder,
-                            InstructionValue::Primitive {
-                                value: PrimitiveValue::Boolean(true),
-                                span: attr_span,
-                            },
-                        )?
-                    }
-                };
-
-                props.push(JsxAttribute::Attribute {
-                    name: prop_name,
-                    name_span: Some(attr.name.span()),
-                    place: value,
-                });
-            }
-        }
-    }
-
-    // Check if this is an fbt/fbs tag, which requires special whitespace handling
-    let is_fbt = matches!(&tag, JsxTag::Builtin(b) if b.name == "fbt" || b.name == "fbs");
-
-    // Check that fbt/fbs tags are module-level imports, not local bindings.
-    // Matches TS: Diagnostics.invariant(tagIdentifier.kind !== 'Identifier', ...)
-    if is_fbt {
-        let tag_name = match &tag {
-            JsxTag::Builtin(b) => b.name,
-            _ => Ident::from("fbt"),
-        };
-        // Get the opening element's name identifier and resolve any local binding.
-        if let Some(name) = jsx_element.opening_element.name.get_identifier_name() {
-            let id_span = Some(jsx_element.opening_element.name.span());
-            // JSX identifiers have no semantic reference, so resolve by name.
-            if builder.resolve_local_binding_by_name(name.as_str(), id_span)?.is_some() {
-                return Err(diagnostics::local_fbt_tag(&tag_name, id_span));
-            }
-        }
-    }
-
-    // Check for duplicate fbt:enum, fbt:plural, fbt:pronoun tags.
-    if is_fbt {
-        let tag_name = match &tag {
-            JsxTag::Builtin(b) => b.name.as_str(),
-            _ => "fbt",
-        };
-        let mut enum_spans: Vec<Option<Span>> = Vec::new();
-        let mut plural_spans: Vec<Option<Span>> = Vec::new();
-        let mut pronoun_spans: Vec<Option<Span>> = Vec::new();
-        collect_fbt_sub_tags(
-            builder,
-            &jsx_element.children,
-            tag_name,
-            &mut enum_spans,
-            &mut plural_spans,
-            &mut pronoun_spans,
-        );
-
-        for (name, locations) in
-            [("enum", &enum_spans), ("plural", &plural_spans), ("pronoun", &pronoun_spans)]
-        {
-            if locations.len() > 1 {
-                let diag = diagnostics::duplicate_fbt_tags(
-                    tag_name,
-                    name,
-                    locations.iter().filter_map(|span| *span),
-                );
-                builder.environment_mut().record_diagnostic(diag);
-            }
-        }
-    }
-
-    // Increment fbt counter before traversing into children, as whitespace
-    // in jsx text is handled differently for fbt subtrees.
-    if is_fbt {
-        builder.fbt_depth += 1;
-    }
-
-    // Lower children
-    let children = ArenaVec::from_iter_in(
-        jsx_element
-            .children
-            .iter()
-            .map(|child| lower_jsx_element(builder, child))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten(),
-        &alloc,
-    );
-
-    if is_fbt {
-        builder.fbt_depth -= 1;
-    }
-
-    Ok(InstructionValue::JsxExpression {
-        tag,
-        props,
-        children: if children.is_empty() { None } else { Some(children) },
-        span,
-        opening_span,
-        opening_name_span,
-        closing_span,
-        closing_name_span,
-    })
+    lower_jsx_tree(builder, JsxTreeStart::Element(jsx_element))
 }
 
 /// Lower a JSX fragment expression. Faithful translation of the original
@@ -5320,24 +5725,353 @@ fn lower_jsx_fragment_expr<'a>(
     builder: &mut HirBuilder<'a, '_>,
     jsx_fragment: &oxc::JSXFragment<'a>,
 ) -> Result<InstructionValue<'a>, OxcDiagnostic> {
-    let span = Some(jsx_fragment.span);
-    let opening_span = Some(jsx_fragment.opening_fragment.span);
-    let closing_span = Some(jsx_fragment.closing_fragment.span);
+    lower_jsx_tree(builder, JsxTreeStart::Fragment(jsx_fragment))
+}
 
-    // Lower children
-    let alloc = builder.environment().allocator;
-    let children = ArenaVec::from_iter_in(
-        jsx_fragment
-            .children
-            .iter()
-            .map(|child| lower_jsx_element(builder, child))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten(),
-        &alloc,
-    );
+enum JsxTreeStart<'b, 'a> {
+    Element(&'b oxc::JSXElement<'a>),
+    Fragment(&'b oxc::JSXFragment<'a>),
+}
 
-    Ok(InstructionValue::JsxFragment { children, span, opening_span, closing_span })
+/// Iteratively lower nested `JSXElement` / `JSXFragment` trees without recursing
+/// on the Rust call stack, preserving attribute, fbt-depth, and child order.
+fn lower_jsx_tree<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    start: JsxTreeStart<'_, 'a>,
+) -> Result<InstructionValue<'a>, OxcDiagnostic> {
+    struct PendingAttr<'a> {
+        name: Ident<'a>,
+        name_span: Option<Span>,
+    }
+
+    enum JsxFrame<'b, 'a> {
+        Element {
+            el: &'b oxc::JSXElement<'a>,
+            tag: JsxTag<'a>,
+            props: ArenaVec<'a, JsxAttribute<'a>>,
+            attr_idx: usize,
+            pending_attr: Option<PendingAttr<'a>>,
+            in_children: bool,
+            is_fbt: bool,
+            children: ArenaVec<'a, Place>,
+            child_idx: usize,
+        },
+        Fragment {
+            frag: &'b oxc::JSXFragment<'a>,
+            children: ArenaVec<'a, Place>,
+            child_idx: usize,
+        },
+    }
+
+    fn init_frame<'b, 'a>(
+        builder: &mut HirBuilder<'a, '_>,
+        node: JsxTreeStart<'b, 'a>,
+    ) -> Result<JsxFrame<'b, 'a>, OxcDiagnostic> {
+        let alloc = builder.environment().allocator;
+        match node {
+            JsxTreeStart::Element(el) => {
+                let tag = lower_jsx_element_name(builder, &el.opening_element.name)?;
+                Ok(JsxFrame::Element {
+                    el,
+                    tag,
+                    props: ArenaVec::new_in(&alloc),
+                    attr_idx: 0,
+                    pending_attr: None,
+                    in_children: false,
+                    is_fbt: false,
+                    children: ArenaVec::new_in(&alloc),
+                    child_idx: 0,
+                })
+            }
+            JsxTreeStart::Fragment(frag) => {
+                Ok(JsxFrame::Fragment { frag, children: ArenaVec::new_in(&alloc), child_idx: 0 })
+            }
+        }
+    }
+
+    let mut frames = vec![init_frame(builder, start)?];
+
+    loop {
+        enum Step<'b, 'a> {
+            PushChild(JsxTreeStart<'b, 'a>),
+            Finish(InstructionValue<'a>),
+        }
+
+        let step = match frames.last_mut().unwrap() {
+            JsxFrame::Element {
+                el,
+                tag,
+                props,
+                attr_idx,
+                pending_attr,
+                in_children,
+                is_fbt,
+                children,
+                child_idx,
+            } => {
+                let mut next_step: Option<Step<'_, 'a>> = None;
+
+                if !*in_children {
+                    while *attr_idx < el.opening_element.attributes.len() {
+                        let attr_item = &el.opening_element.attributes[*attr_idx];
+                        *attr_idx += 1;
+                        match attr_item {
+                            oxc::JSXAttributeItem::SpreadAttribute(spread) => {
+                                let argument =
+                                    lower_expression_to_temporary(builder, &spread.argument)?;
+                                props.push(JsxAttribute::SpreadAttribute {
+                                    argument,
+                                    span: Some(spread.span),
+                                });
+                            }
+                            oxc::JSXAttributeItem::Attribute(attr) => {
+                                let prop_name = match &attr.name {
+                                    oxc::JSXAttributeName::Identifier(id) => {
+                                        Ident::from(id.name.as_str())
+                                    }
+                                    oxc::JSXAttributeName::NamespacedName(ns) => format_ident!(
+                                        builder.environment().allocator,
+                                        "{}:{}",
+                                        ns.namespace.name,
+                                        ns.name.name
+                                    ),
+                                };
+                                let name_span = Some(attr.name.span());
+                                match &attr.value {
+                                    Some(oxc::JSXAttributeValue::StringLiteral(s)) => {
+                                        let str_span = Some(s.span);
+                                        let decoded = match s.value.as_str() {
+                                            Some(value) => decode_jsx_entities(
+                                                value,
+                                                builder.environment().allocator,
+                                            ),
+                                            None => s.value,
+                                        };
+                                        let value = lower_value_to_temporary(
+                                            builder,
+                                            InstructionValue::Primitive {
+                                                value: PrimitiveValue::String(decoded),
+                                                span: str_span,
+                                            },
+                                        )?;
+                                        props.push(JsxAttribute::Attribute {
+                                            name: prop_name,
+                                            name_span,
+                                            place: value,
+                                        });
+                                    }
+                                    Some(oxc::JSXAttributeValue::ExpressionContainer(
+                                        container,
+                                    )) => match &container.expression {
+                                        oxc::JSXExpression::EmptyExpression(_) => continue,
+                                        other => {
+                                            let expr = other.as_expression().expect(
+                                                "non-empty JSX expression is an expression",
+                                            );
+                                            let value =
+                                                lower_expression_to_temporary(builder, expr)?;
+                                            props.push(JsxAttribute::Attribute {
+                                                name: prop_name,
+                                                name_span,
+                                                place: value,
+                                            });
+                                        }
+                                    },
+                                    Some(oxc::JSXAttributeValue::Element(child_el)) => {
+                                        *pending_attr =
+                                            Some(PendingAttr { name: prop_name, name_span });
+                                        next_step =
+                                            Some(Step::PushChild(JsxTreeStart::Element(child_el)));
+                                        break;
+                                    }
+                                    Some(oxc::JSXAttributeValue::Fragment(child_frag)) => {
+                                        *pending_attr =
+                                            Some(PendingAttr { name: prop_name, name_span });
+                                        next_step = Some(Step::PushChild(JsxTreeStart::Fragment(
+                                            child_frag,
+                                        )));
+                                        break;
+                                    }
+                                    None => {
+                                        let attr_span = Some(attr.span);
+                                        let value = lower_value_to_temporary(
+                                            builder,
+                                            InstructionValue::Primitive {
+                                                value: PrimitiveValue::Boolean(true),
+                                                span: attr_span,
+                                            },
+                                        )?;
+                                        props.push(JsxAttribute::Attribute {
+                                            name: prop_name,
+                                            name_span,
+                                            place: value,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if next_step.is_none() {
+                        *in_children = true;
+                        *is_fbt =
+                            matches!(tag, JsxTag::Builtin(b) if b.name == "fbt" || b.name == "fbs");
+                        if *is_fbt {
+                            let tag_name = match tag {
+                                JsxTag::Builtin(b) => b.name,
+                                _ => Ident::from("fbt"),
+                            };
+                            if let Some(name) = el.opening_element.name.get_identifier_name() {
+                                let id_span = Some(el.opening_element.name.span());
+                                if builder
+                                    .resolve_local_binding_by_name(name.as_str(), id_span)?
+                                    .is_some()
+                                {
+                                    return Err(diagnostics::local_fbt_tag(&tag_name, id_span));
+                                }
+                            }
+                            let tag_name_str = tag_name.as_str();
+                            let mut enum_spans: Vec<Option<Span>> = Vec::new();
+                            let mut plural_spans: Vec<Option<Span>> = Vec::new();
+                            let mut pronoun_spans: Vec<Option<Span>> = Vec::new();
+                            collect_fbt_sub_tags(
+                                builder,
+                                &el.children,
+                                tag_name_str,
+                                &mut enum_spans,
+                                &mut plural_spans,
+                                &mut pronoun_spans,
+                            );
+                            for (name, locations) in [
+                                ("enum", &enum_spans),
+                                ("plural", &plural_spans),
+                                ("pronoun", &pronoun_spans),
+                            ] {
+                                if locations.len() > 1 {
+                                    let diag = diagnostics::duplicate_fbt_tags(
+                                        tag_name_str,
+                                        name,
+                                        locations.iter().filter_map(|span| *span),
+                                    );
+                                    builder.environment_mut().record_diagnostic(diag);
+                                }
+                            }
+                            builder.fbt_depth += 1;
+                        }
+                    }
+                }
+
+                if next_step.is_none() {
+                    while *child_idx < el.children.len() {
+                        let child = &el.children[*child_idx];
+                        *child_idx += 1;
+                        match child {
+                            oxc::JSXChild::Element(child_el) => {
+                                next_step = Some(Step::PushChild(JsxTreeStart::Element(child_el)));
+                                break;
+                            }
+                            oxc::JSXChild::Fragment(child_frag) => {
+                                next_step =
+                                    Some(Step::PushChild(JsxTreeStart::Fragment(child_frag)));
+                                break;
+                            }
+                            other => {
+                                if let Some(place) = lower_jsx_element(builder, other)? {
+                                    children.push(place);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(step) = next_step {
+                    step
+                } else {
+                    if *is_fbt {
+                        builder.fbt_depth -= 1;
+                    }
+                    let JsxFrame::Element { el, tag, props, children, .. } = frames.pop().unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    Step::Finish(InstructionValue::JsxExpression {
+                        tag,
+                        props,
+                        children: if children.is_empty() { None } else { Some(children) },
+                        span: Some(el.span),
+                        opening_span: Some(el.opening_element.span),
+                        opening_name_span: Some(el.opening_element.name.span()),
+                        closing_span: el.closing_element.as_ref().map(|c| c.span),
+                        closing_name_span: el.closing_element.as_ref().map(|c| c.name.span()),
+                    })
+                }
+            }
+            JsxFrame::Fragment { frag, children, child_idx } => {
+                let mut next_step: Option<Step<'_, 'a>> = None;
+                while *child_idx < frag.children.len() {
+                    let child = &frag.children[*child_idx];
+                    *child_idx += 1;
+                    match child {
+                        oxc::JSXChild::Element(child_el) => {
+                            next_step = Some(Step::PushChild(JsxTreeStart::Element(child_el)));
+                            break;
+                        }
+                        oxc::JSXChild::Fragment(child_frag) => {
+                            next_step = Some(Step::PushChild(JsxTreeStart::Fragment(child_frag)));
+                            break;
+                        }
+                        other => {
+                            if let Some(place) = lower_jsx_element(builder, other)? {
+                                children.push(place);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(step) = next_step {
+                    step
+                } else {
+                    let JsxFrame::Fragment { frag, children, .. } = frames.pop().unwrap() else {
+                        unreachable!()
+                    };
+                    Step::Finish(InstructionValue::JsxFragment {
+                        children,
+                        span: Some(frag.span),
+                        opening_span: Some(frag.opening_fragment.span),
+                        closing_span: Some(frag.closing_fragment.span),
+                    })
+                }
+            }
+        };
+
+        match step {
+            Step::PushChild(child_node) => {
+                frames.push(init_frame(builder, child_node)?);
+            }
+            Step::Finish(value) => {
+                if frames.is_empty() {
+                    return Ok(value);
+                }
+                let place = lower_value_to_temporary(builder, value)?;
+                match frames.last_mut().unwrap() {
+                    JsxFrame::Element { props, pending_attr, children, .. } => {
+                        if let Some(attr) = pending_attr.take() {
+                            props.push(JsxAttribute::Attribute {
+                                name: attr.name,
+                                name_span: attr.name_span,
+                                place,
+                            });
+                        } else {
+                            children.push(place);
+                        }
+                    }
+                    JsxFrame::Fragment { children, .. } => {
+                        children.push(place);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Lower a JSX element name into a `JsxTag`. Faithful translation of the original

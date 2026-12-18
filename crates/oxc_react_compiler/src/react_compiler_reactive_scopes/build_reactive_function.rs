@@ -9,17 +9,18 @@
 
 use std::mem::discriminant;
 
+use oxc_ast::ast::LogicalOperator;
 use oxc_diagnostics::OxcDiagnostic;
 use rustc_hash::FxHashSet;
 
 use crate::diagnostics;
 use crate::react_compiler_hir::environment::Environment;
 use crate::react_compiler_hir::{
-    BasicBlock, BlockId, EvaluationOrder, GotoVariant, HirFunction, InstructionId,
+    BasicBlock, BlockId, Case, EvaluationOrder, GotoVariant, HirFunction, InstructionId,
     InstructionValue, Place, PrimitiveValue, PrunedReactiveScopeBlock, ReactiveBlock,
     ReactiveFunction, ReactiveInstruction, ReactiveLabel, ReactiveScopeBlock, ReactiveStatement,
     ReactiveSwitchCase, ReactiveTerminal, ReactiveTerminalStatement, ReactiveTerminalTargetKind,
-    ReactiveValue, Terminal,
+    ReactiveValue, ScopeId, Terminal,
 };
 use oxc_allocator::{ArenaBox, ArenaVec, CloneIn};
 use oxc_span::Span;
@@ -289,692 +290,1164 @@ impl<'a, 'b, 'h> Driver<'a, 'b, 'h> {
         ArenaBox::new_in(value, &self.env.allocator)
     }
 
-    fn traverse_block(&mut self, block_id: BlockId) -> Result<ReactiveBlock<'a>, OxcDiagnostic> {
-        let mut block_value = ArenaVec::new_in(&self.env.allocator);
-        self.visit_block(block_id, &mut block_value)?;
-        Ok(block_value)
-    }
-
     fn visit_block(
         &mut self,
-        mut block_id: BlockId,
-        block_value: &mut ReactiveBlock<'a>,
+        root_block_id: BlockId,
+        root_block_value: &mut ReactiveBlock<'a>,
     ) -> Result<(), OxcDiagnostic> {
-        // Use a loop to avoid deep recursion for fallthrough chains.
-        // Each terminal that would tail-call visit_block(fallthrough, block_value)
-        // instead sets next_block and continues the loop.
+        let mut frames: Vec<BlockFrame<'a>> = Vec::new();
+        let mut cur_block_value =
+            std::mem::replace(root_block_value, ArenaVec::new_in(&self.env.allocator));
+        let mut next_block = Some(root_block_id);
+
         loop {
-            // Extract data from block before any mutable operations
-            let block = &self.hir.body.blocks[&block_id];
-            let block_id_val = block.id;
-            let instructions: Vec<_> = block.instructions.iter().copied().collect();
-            let terminal = block.terminal.clone_in(self.env.allocator);
-            let terminal_source_span = terminal.span().copied().unwrap_or_default();
+            if let Some(block_id) = next_block {
+                next_block = None;
 
-            if !self.cx.emitted.insert(block_id_val) {
-                return Err(diagnostics::block_already_emitted(block_id_val.index()));
-            }
+                // Extract data from block before any mutable operations
+                let block = &self.hir.body.blocks[&block_id];
+                let block_id_val = block.id;
+                let instructions: Vec<_> = block.instructions.iter().copied().collect();
+                let terminal = block.terminal.clone_in(self.env.allocator);
+                let terminal_source_span = terminal.span().copied().unwrap_or_default();
 
-            // Emit instructions
-            for instr_id in &instructions {
-                let instr = &self.hir.instructions[instr_id.index()];
-                block_value.push(ReactiveStatement::Instruction(ReactiveInstruction {
-                    id: instr.id,
-                    lvalue: Some(instr.lvalue),
-                    value: ReactiveValue::Instruction(instr.value.clone_in(self.env.allocator)),
-                    span: instr.span,
-                }));
-            }
-
-            // Process terminal
-            let mut schedule_ids: Vec<u32> = Vec::new();
-            let mut next_block: Option<BlockId> = None;
-
-            match &terminal {
-                Terminal::If {
-                    test,
-                    consequent,
-                    consequent_span,
-                    alternate,
-                    alternate_span,
-                    fallthrough,
-                    id,
-                    ..
-                } => {
-                    // TS: reachable(fallthrough) && !isScheduled(fallthrough)
-                    let fallthrough_id =
-                        if self.cx.reachable(*fallthrough) && !self.cx.is_scheduled(*fallthrough) {
-                            Some(*fallthrough)
-                        } else {
-                            None
-                        };
-                    // TS: alternate !== fallthrough ? alternate : null
-                    let alternate_id =
-                        if *alternate != *fallthrough { Some(*alternate) } else { None };
-
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
-                    }
-
-                    let consequent_block = if self.cx.is_scheduled(*consequent) {
-                        return Err(diagnostics::if_consequent_already_scheduled(
-                            consequent.index(),
-                        ));
-                    } else {
-                        self.traverse_block(*consequent)?
-                    };
-
-                    let alternate_block = if let Some(alt) = alternate_id {
-                        if self.cx.is_scheduled(alt) {
-                            return Err(diagnostics::if_alternate_already_scheduled(alt.index()));
-                        } else {
-                            Some(self.traverse_block(alt)?)
-                        }
-                    } else {
-                        None
-                    };
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::If {
-                                test: *test,
-                                consequent: consequent_block,
-                                consequent_span: *consequent_span,
-                                alternate: alternate_block,
-                                alternate_span: *alternate_span,
-                                id: *id,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
+                if !self.cx.emitted.insert(block_id_val) {
+                    return Err(diagnostics::block_already_emitted(block_id_val.index()));
                 }
 
-                Terminal::Switch { test, cases, fallthrough, id, .. } => {
-                    // TS: reachable(fallthrough) && !isScheduled(fallthrough)
-                    let fallthrough_id =
-                        if self.cx.reachable(*fallthrough) && !self.cx.is_scheduled(*fallthrough) {
-                            Some(*fallthrough)
-                        } else {
-                            None
-                        };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "switch")?);
-                    }
-
-                    // TS processes cases in reverse order, then reverses the result.
-                    // This ensures that later cases are scheduled when earlier cases
-                    // are traversed, matching fallthrough semantics.
-                    let mut reactive_cases = ArenaVec::new_in(&self.env.allocator);
-                    for case in cases.iter().rev() {
-                        let case_block_id = case.block;
-
-                        if self.cx.is_scheduled(case_block_id) {
-                            // TS: asserts case.block === fallthrough, then skips (return)
-                            if case_block_id != *fallthrough {
-                                return Err(diagnostics::invariant_unexpected_switch_where_case_already_scheduled_and_block_not_fallthrough());
-                            }
-                            continue;
-                        }
-
-                        let consequent = self.traverse_block(case_block_id)?;
-                        let case_schedule_id = self.cx.schedule(case_block_id, "case")?;
-                        schedule_ids.push(case_schedule_id);
-
-                        reactive_cases.push(ReactiveSwitchCase {
-                            test: case.test,
-                            block: Some(consequent),
-                            span: case.span,
-                        });
-                    }
-                    reactive_cases.reverse();
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::Switch {
-                                test: *test,
-                                cases: reactive_cases,
-                                id: *id,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::DoWhile { loop_block, loop_block_span, test, fallthrough, id, span } => {
-                    let fallthrough_id =
-                        if !self.cx.is_scheduled(*fallthrough) { Some(*fallthrough) } else { None };
-                    let loop_id =
-                        if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
-                            Some(*loop_block)
-                        } else {
-                            None
-                        };
-
-                    schedule_ids.push(self.cx.schedule_loop(
-                        *fallthrough,
-                        *test,
-                        Some(*loop_block),
-                    )?);
-
-                    let loop_body = if let Some(lid) = loop_id {
-                        self.traverse_block(lid)?
-                    } else {
-                        return Err(
-                            diagnostics::invariant_unexpected_do_while_where_loop_already_scheduled(
-                            ),
-                        );
-                    };
-                    let test_result = self.visit_value_block(*test, *span, None)?;
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::DoWhile {
-                                loop_block: loop_body,
-                                loop_block_span: *loop_block_span,
-                                test: test_result.value,
-                                id: *id,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::While { test, loop_block, loop_block_span, fallthrough, id, span } => {
-                    // TS: reachable(fallthrough) && !isScheduled(fallthrough)
-                    let fallthrough_id =
-                        if self.cx.reachable(*fallthrough) && !self.cx.is_scheduled(*fallthrough) {
-                            Some(*fallthrough)
-                        } else {
-                            None
-                        };
-                    let loop_id =
-                        if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
-                            Some(*loop_block)
-                        } else {
-                            None
-                        };
-
-                    schedule_ids.push(self.cx.schedule_loop(
-                        *fallthrough,
-                        *test,
-                        Some(*loop_block),
-                    )?);
-
-                    let test_result = self.visit_value_block(*test, *span, None)?;
-
-                    let loop_body = if let Some(lid) = loop_id {
-                        self.traverse_block(lid)?
-                    } else {
-                        return Err(
-                            diagnostics::invariant_unexpected_while_where_loop_already_scheduled(),
-                        );
-                    };
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::While {
-                                test: test_result.value,
-                                loop_block: loop_body,
-                                loop_block_span: *loop_block_span,
-                                id: *id,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::For {
-                    init,
-                    test,
-                    update,
-                    loop_block,
-                    loop_block_span,
-                    fallthrough,
-                    id,
-                    span,
-                } => {
-                    let loop_id =
-                        if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
-                            Some(*loop_block)
-                        } else {
-                            None
-                        };
-
-                    let fallthrough_id =
-                        if !self.cx.is_scheduled(*fallthrough) { Some(*fallthrough) } else { None };
-
-                    // Continue block is update (if present) or test
-                    let continue_block = update.unwrap_or(*test);
-                    schedule_ids.push(self.cx.schedule_loop(
-                        *fallthrough,
-                        continue_block,
-                        Some(*loop_block),
-                    )?);
-
-                    let init_result = self.visit_value_block(*init, *span, None)?;
-                    let init_value = self.value_block_result_to_sequence(init_result, *span);
-
-                    let test_result = self.visit_value_block(*test, *span, None)?;
-
-                    let update_result = match update {
-                        Some(u) => Some(self.visit_value_block(*u, *span, None)?),
-                        None => None,
-                    };
-
-                    let loop_body = if let Some(lid) = loop_id {
-                        self.traverse_block(lid)?
-                    } else {
-                        return Err(
-                            diagnostics::invariant_unexpected_where_loop_already_scheduled(),
-                        );
-                    };
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::For {
-                                init: init_value,
-                                test: test_result.value,
-                                update: update_result.map(|r| r.value),
-                                loop_block: loop_body,
-                                loop_block_span: *loop_block_span,
-                                id: *id,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::ForOf {
-                    init,
-                    test,
-                    loop_block,
-                    loop_block_span,
-                    left_span,
-                    fallthrough,
-                    id,
-                    span,
-                } => {
-                    let loop_id =
-                        if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
-                            Some(*loop_block)
-                        } else {
-                            None
-                        };
-
-                    let fallthrough_id =
-                        if !self.cx.is_scheduled(*fallthrough) { Some(*fallthrough) } else { None };
-
-                    // TS: scheduleLoop(fallthrough, init, loop)
-                    schedule_ids.push(self.cx.schedule_loop(
-                        *fallthrough,
-                        *init,
-                        Some(*loop_block),
-                    )?);
-
-                    let init_result = self.visit_value_block(*init, *span, None)?;
-                    let init_value = self.value_block_result_to_sequence(init_result, *span);
-
-                    let test_result = self.visit_value_block(*test, *span, None)?;
-                    let test_value = self.value_block_result_to_sequence(test_result, *span);
-
-                    let loop_body = if let Some(lid) = loop_id {
-                        self.traverse_block(lid)?
-                    } else {
-                        return Err(
-                            diagnostics::invariant_unexpected_where_loop_already_scheduled_2(),
-                        );
-                    };
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::ForOf {
-                                init: init_value,
-                                test: test_value,
-                                loop_block: loop_body,
-                                loop_block_span: *loop_block_span,
-                                left_span: *left_span,
-                                id: *id,
-                                span: *span,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::ForIn {
-                    init,
-                    loop_block,
-                    loop_block_span,
-                    left_span,
-                    fallthrough,
-                    id,
-                    span,
-                } => {
-                    let loop_id =
-                        if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
-                            Some(*loop_block)
-                        } else {
-                            None
-                        };
-
-                    let fallthrough_id =
-                        if !self.cx.is_scheduled(*fallthrough) { Some(*fallthrough) } else { None };
-
-                    schedule_ids.push(self.cx.schedule_loop(
-                        *fallthrough,
-                        *init,
-                        Some(*loop_block),
-                    )?);
-
-                    let init_result = self.visit_value_block(*init, *span, None)?;
-                    let init_value = self.value_block_result_to_sequence(init_result, *span);
-
-                    let loop_body = if let Some(lid) = loop_id {
-                        self.traverse_block(lid)?
-                    } else {
-                        return Err(
-                            diagnostics::invariant_unexpected_where_loop_already_scheduled_3(),
-                        );
-                    };
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::ForIn {
-                                init: init_value,
-                                loop_block: loop_body,
-                                loop_block_span: *loop_block_span,
-                                left_span: *left_span,
-                                id: *id,
-                                span: *span,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::Label { block: label_block, block_span, fallthrough, id, .. } => {
-                    // TS: reachable(fallthrough) && !isScheduled(fallthrough)
-                    let fallthrough_id =
-                        if self.cx.reachable(*fallthrough) && !self.cx.is_scheduled(*fallthrough) {
-                            Some(*fallthrough)
-                        } else {
-                            None
-                        };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
-                    }
-
-                    if self.cx.is_scheduled(*label_block) {
-                        return Err(
-                            diagnostics::invariant_unexpected_label_where_block_already_scheduled(),
-                        );
-                    }
-                    let label_body = self.traverse_block(*label_block)?;
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::Label {
-                                block: label_body,
-                                block_span: *block_span,
-                                id: *id,
-                            },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::Sequence { .. }
-                | Terminal::Optional { .. }
-                | Terminal::Ternary { .. }
-                | Terminal::Logical { .. } => {
-                    let fallthrough = match &terminal {
-                        Terminal::Sequence { fallthrough, .. }
-                        | Terminal::Optional { fallthrough, .. }
-                        | Terminal::Ternary { fallthrough, .. }
-                        | Terminal::Logical { fallthrough, .. } => *fallthrough,
-                        _ => unreachable!(),
-                    };
-                    let fallthrough_id =
-                        if !self.cx.is_scheduled(fallthrough) { Some(fallthrough) } else { None };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
-                    }
-
-                    let result = self.visit_value_block_terminal(&terminal)?;
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Instruction(ReactiveInstruction {
-                        id: result.id,
-                        lvalue: Some(result.place),
-                        value: result.value,
-                        span: *terminal_span(&terminal),
+                // Emit instructions
+                for instr_id in &instructions {
+                    let instr = &self.hir.instructions[instr_id.index()];
+                    cur_block_value.push(ReactiveStatement::Instruction(ReactiveInstruction {
+                        id: instr.id,
+                        lvalue: Some(instr.lvalue),
+                        value: ReactiveValue::Instruction(instr.value.clone_in(self.env.allocator)),
+                        span: instr.span,
                     }));
-
-                    next_block = fallthrough_id;
                 }
 
-                Terminal::Goto { block: goto_block, variant, id, .. } => {
-                    match variant {
+                // Process terminal
+                let mut schedule_ids: Vec<u32> = Vec::new();
+
+                match &terminal {
+                    Terminal::If {
+                        test,
+                        consequent,
+                        consequent_span,
+                        alternate,
+                        alternate_span,
+                        fallthrough,
+                        id,
+                        ..
+                    } => {
+                        let fallthrough_id = if self.cx.reachable(*fallthrough)
+                            && !self.cx.is_scheduled(*fallthrough)
+                        {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+                        let alternate_id =
+                            if *alternate != *fallthrough { Some(*alternate) } else { None };
+
+                        if let Some(ft) = fallthrough_id {
+                            schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        }
+
+                        if self.cx.is_scheduled(*consequent) {
+                            return Err(diagnostics::if_consequent_already_scheduled(
+                                consequent.index(),
+                            ));
+                        }
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::IfConsequent {
+                                test: *test,
+                                consequent_span: *consequent_span,
+                                alternate_id,
+                                alternate_span: *alternate_span,
+                                fallthrough_id,
+                                id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(*consequent);
+                    }
+
+                    Terminal::Switch { test, cases, fallthrough, id, .. } => {
+                        let fallthrough_id = if self.cx.reachable(*fallthrough)
+                            && !self.cx.is_scheduled(*fallthrough)
+                        {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+                        if let Some(ft) = fallthrough_id {
+                            schedule_ids.push(self.cx.schedule(ft, "switch")?);
+                        }
+
+                        let cases_rev: Vec<Case> = cases.iter().rev().copied().collect();
+                        let reactive_cases = ArenaVec::new_in(&self.env.allocator);
+                        let mut next_idx = 0usize;
+                        let mut first_case: Option<Case> = None;
+                        while next_idx < cases_rev.len() {
+                            let case = cases_rev[next_idx];
+                            next_idx += 1;
+                            if self.cx.is_scheduled(case.block) {
+                                if case.block != *fallthrough {
+                                    return Err(diagnostics::invariant_unexpected_switch_where_case_already_scheduled_and_block_not_fallthrough());
+                                }
+                                continue;
+                            }
+                            first_case = Some(case);
+                            break;
+                        }
+
+                        if let Some(case) = first_case {
+                            let parent_value = std::mem::replace(
+                                &mut cur_block_value,
+                                ArenaVec::new_in(&self.env.allocator),
+                            );
+                            frames.push(BlockFrame {
+                                block_value: parent_value,
+                                pending: PendingBlockTerminal::SwitchCase {
+                                    test: *test,
+                                    cases_rev,
+                                    next_idx,
+                                    reactive_cases,
+                                    current_case: case,
+                                    fallthrough: *fallthrough,
+                                    fallthrough_id,
+                                    id: *id,
+                                    span: terminal_source_span,
+                                    schedule_ids,
+                                },
+                            });
+                            next_block = Some(case.block);
+                        } else {
+                            self.cx.unschedule_all(&schedule_ids)?;
+                            cur_block_value.push(ReactiveStatement::Terminal(
+                                self.box_in(ReactiveTerminalStatement {
+                                    terminal: ReactiveTerminal::Switch {
+                                        test: *test,
+                                        cases: reactive_cases,
+                                        id: *id,
+                                    },
+                                    label: fallthrough_id
+                                        .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                    span: terminal_source_span,
+                                }),
+                            ));
+                            next_block = fallthrough_id;
+                        }
+                    }
+
+                    Terminal::DoWhile {
+                        loop_block,
+                        loop_block_span,
+                        test,
+                        fallthrough,
+                        id,
+                        span,
+                    } => {
+                        let fallthrough_id = if !self.cx.is_scheduled(*fallthrough) {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+                        let loop_id =
+                            if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
+                                Some(*loop_block)
+                            } else {
+                                None
+                            };
+
+                        schedule_ids.push(self.cx.schedule_loop(
+                            *fallthrough,
+                            *test,
+                            Some(*loop_block),
+                        )?);
+
+                        let Some(lid) = loop_id else {
+                            return Err(
+                                diagnostics::invariant_unexpected_do_while_where_loop_already_scheduled(),
+                            );
+                        };
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::DoWhileBody {
+                                loop_block_span: *loop_block_span,
+                                test: *test,
+                                term_span: *span,
+                                fallthrough_id,
+                                id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(lid);
+                    }
+
+                    Terminal::While {
+                        test,
+                        loop_block,
+                        loop_block_span,
+                        fallthrough,
+                        id,
+                        span,
+                    } => {
+                        let fallthrough_id = if self.cx.reachable(*fallthrough)
+                            && !self.cx.is_scheduled(*fallthrough)
+                        {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+                        let loop_id =
+                            if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
+                                Some(*loop_block)
+                            } else {
+                                None
+                            };
+
+                        schedule_ids.push(self.cx.schedule_loop(
+                            *fallthrough,
+                            *test,
+                            Some(*loop_block),
+                        )?);
+
+                        let test_result = self.visit_value_block(*test, *span, None)?;
+
+                        let Some(lid) = loop_id else {
+                            return Err(
+                                diagnostics::invariant_unexpected_while_where_loop_already_scheduled(),
+                            );
+                        };
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::WhileBody {
+                                test_value: test_result.value,
+                                loop_block_span: *loop_block_span,
+                                fallthrough_id,
+                                id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(lid);
+                    }
+
+                    Terminal::For {
+                        init,
+                        test,
+                        update,
+                        loop_block,
+                        loop_block_span,
+                        fallthrough,
+                        id,
+                        span,
+                    } => {
+                        let loop_id =
+                            if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
+                                Some(*loop_block)
+                            } else {
+                                None
+                            };
+
+                        let fallthrough_id = if !self.cx.is_scheduled(*fallthrough) {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+
+                        let continue_block = update.unwrap_or(*test);
+                        schedule_ids.push(self.cx.schedule_loop(
+                            *fallthrough,
+                            continue_block,
+                            Some(*loop_block),
+                        )?);
+
+                        let init_result = self.visit_value_block(*init, *span, None)?;
+                        let init_value = self.value_block_result_to_sequence(init_result, *span);
+
+                        let test_result = self.visit_value_block(*test, *span, None)?;
+
+                        let update_result = match update {
+                            Some(u) => Some(self.visit_value_block(*u, *span, None)?),
+                            None => None,
+                        };
+
+                        let Some(lid) = loop_id else {
+                            return Err(
+                                diagnostics::invariant_unexpected_where_loop_already_scheduled(),
+                            );
+                        };
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::ForBody {
+                                init_value,
+                                test_value: test_result.value,
+                                update_value: update_result.map(|r| r.value),
+                                loop_block_span: *loop_block_span,
+                                fallthrough_id,
+                                id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(lid);
+                    }
+
+                    Terminal::ForOf {
+                        init,
+                        test,
+                        loop_block,
+                        loop_block_span,
+                        left_span,
+                        fallthrough,
+                        id,
+                        span,
+                    } => {
+                        let loop_id =
+                            if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
+                                Some(*loop_block)
+                            } else {
+                                None
+                            };
+
+                        let fallthrough_id = if !self.cx.is_scheduled(*fallthrough) {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+
+                        schedule_ids.push(self.cx.schedule_loop(
+                            *fallthrough,
+                            *init,
+                            Some(*loop_block),
+                        )?);
+
+                        let init_result = self.visit_value_block(*init, *span, None)?;
+                        let init_value = self.value_block_result_to_sequence(init_result, *span);
+
+                        let test_result = self.visit_value_block(*test, *span, None)?;
+                        let test_value = self.value_block_result_to_sequence(test_result, *span);
+
+                        let Some(lid) = loop_id else {
+                            return Err(
+                                diagnostics::invariant_unexpected_where_loop_already_scheduled_2(),
+                            );
+                        };
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::ForOfBody {
+                                init_value,
+                                test_value,
+                                loop_block_span: *loop_block_span,
+                                left_span: *left_span,
+                                term_span: *span,
+                                fallthrough_id,
+                                id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(lid);
+                    }
+
+                    Terminal::ForIn {
+                        init,
+                        loop_block,
+                        loop_block_span,
+                        left_span,
+                        fallthrough,
+                        id,
+                        span,
+                    } => {
+                        let loop_id =
+                            if !self.cx.is_scheduled(*loop_block) && *loop_block != *fallthrough {
+                                Some(*loop_block)
+                            } else {
+                                None
+                            };
+
+                        let fallthrough_id = if !self.cx.is_scheduled(*fallthrough) {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+
+                        schedule_ids.push(self.cx.schedule_loop(
+                            *fallthrough,
+                            *init,
+                            Some(*loop_block),
+                        )?);
+
+                        let init_result = self.visit_value_block(*init, *span, None)?;
+                        let init_value = self.value_block_result_to_sequence(init_result, *span);
+
+                        let Some(lid) = loop_id else {
+                            return Err(
+                                diagnostics::invariant_unexpected_where_loop_already_scheduled_3(),
+                            );
+                        };
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::ForInBody {
+                                init_value,
+                                loop_block_span: *loop_block_span,
+                                left_span: *left_span,
+                                term_span: *span,
+                                fallthrough_id,
+                                id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(lid);
+                    }
+
+                    Terminal::Label { block: label_block, block_span, fallthrough, id, .. } => {
+                        let fallthrough_id = if self.cx.reachable(*fallthrough)
+                            && !self.cx.is_scheduled(*fallthrough)
+                        {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+                        if let Some(ft) = fallthrough_id {
+                            schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        }
+
+                        if self.cx.is_scheduled(*label_block) {
+                            return Err(
+                                diagnostics::invariant_unexpected_label_where_block_already_scheduled(),
+                            );
+                        }
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::LabelBody {
+                                block_span: *block_span,
+                                fallthrough_id,
+                                id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(*label_block);
+                    }
+
+                    Terminal::Sequence { .. }
+                    | Terminal::Optional { .. }
+                    | Terminal::Ternary { .. }
+                    | Terminal::Logical { .. } => {
+                        let fallthrough = match &terminal {
+                            Terminal::Sequence { fallthrough, .. }
+                            | Terminal::Optional { fallthrough, .. }
+                            | Terminal::Ternary { fallthrough, .. }
+                            | Terminal::Logical { fallthrough, .. } => *fallthrough,
+                            _ => unreachable!(),
+                        };
+                        let fallthrough_id = if !self.cx.is_scheduled(fallthrough) {
+                            Some(fallthrough)
+                        } else {
+                            None
+                        };
+                        if let Some(ft) = fallthrough_id {
+                            schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        }
+
+                        let result = self.visit_value_block_terminal(&terminal)?;
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Instruction(ReactiveInstruction {
+                            id: result.id,
+                            lvalue: Some(result.place),
+                            value: result.value,
+                            span: *terminal_span(&terminal),
+                        }));
+
+                        next_block = fallthrough_id;
+                    }
+
+                    Terminal::Goto { block: goto_block, variant, id, .. } => match variant {
                         GotoVariant::Break => {
                             if let Some(stmt) =
                                 self.visit_break(*goto_block, *id, terminal_source_span)?
                             {
-                                block_value.push(stmt);
+                                cur_block_value.push(stmt);
                             }
                         }
                         GotoVariant::Continue => {
                             let stmt =
                                 self.visit_continue(*goto_block, *id, terminal_source_span)?;
-                            block_value.push(stmt);
+                            cur_block_value.push(stmt);
                         }
-                        GotoVariant::Try => {
-                            // noop
+                        GotoVariant::Try => {}
+                    },
+
+                    Terminal::MaybeThrow { continuation, .. } => {
+                        if !self.cx.is_scheduled(*continuation) {
+                            next_block = Some(*continuation);
                         }
                     }
-                }
 
-                Terminal::MaybeThrow { continuation, .. } => {
-                    if !self.cx.is_scheduled(*continuation) {
-                        next_block = Some(*continuation);
-                    }
-                }
-
-                Terminal::Try {
-                    block: try_block,
-                    block_span,
-                    handler_binding,
-                    handler,
-                    handler_span,
-                    fallthrough,
-                    id,
-                    ..
-                } => {
-                    let fallthrough_id =
-                        if self.cx.reachable(*fallthrough) && !self.cx.is_scheduled(*fallthrough) {
+                    Terminal::Try {
+                        block: try_block,
+                        block_span,
+                        handler_binding,
+                        handler,
+                        handler_span,
+                        fallthrough,
+                        id,
+                        ..
+                    } => {
+                        let fallthrough_id = if self.cx.reachable(*fallthrough)
+                            && !self.cx.is_scheduled(*fallthrough)
+                        {
                             Some(*fallthrough)
                         } else {
                             None
                         };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
-                    }
-                    self.cx.schedule_catch_handler(*handler);
+                        if let Some(ft) = fallthrough_id {
+                            schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        }
+                        self.cx.schedule_catch_handler(*handler);
 
-                    let try_body = self.traverse_block(*try_block)?;
-                    let handler_body = self.traverse_block(*handler)?;
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::Try {
-                                block: try_body,
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::TryBody {
                                 block_span: *block_span,
                                 handler_binding: *handler_binding,
-                                handler: handler_body,
+                                handler: *handler,
                                 handler_span: *handler_span,
+                                fallthrough_id,
                                 id: *id,
+                                span: terminal_source_span,
+                                schedule_ids,
                             },
-                            label:
-                                fallthrough_id.map(|ft| ReactiveLabel { id: ft, implicit: false }),
-                            span: terminal_source_span,
-                        },
-                    )));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::Scope { fallthrough, block: scope_block, scope, .. } => {
-                    let fallthrough_id =
-                        if !self.cx.is_scheduled(*fallthrough) { Some(*fallthrough) } else { None };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
-                        self.cx.scope_fallthroughs.insert(ft);
+                        });
+                        next_block = Some(*try_block);
                     }
 
-                    if self.cx.is_scheduled(*scope_block) {
-                        return Err(
-                            diagnostics::invariant_unexpected_scope_where_block_already_scheduled(),
-                        );
-                    }
-                    let scope_body = self.traverse_block(*scope_block)?;
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::Scope(ReactiveScopeBlock {
-                        scope: *scope,
-                        instructions: scope_body,
-                    }));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::PrunedScope { fallthrough, block: scope_block, scope, .. } => {
-                    let fallthrough_id =
-                        if !self.cx.is_scheduled(*fallthrough) { Some(*fallthrough) } else { None };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
-                        self.cx.scope_fallthroughs.insert(ft);
-                    }
-
-                    if self.cx.is_scheduled(*scope_block) {
-                        return Err(
-                            diagnostics::invariant_unexpected_scope_where_block_already_scheduled_2(
-                            ),
-                        );
-                    }
-                    let scope_body = self.traverse_block(*scope_block)?;
-
-                    self.cx.unschedule_all(&schedule_ids)?;
-                    block_value.push(ReactiveStatement::PrunedScope(PrunedReactiveScopeBlock {
-                        scope: *scope,
-                        instructions: scope_body,
-                    }));
-
-                    next_block = fallthrough_id;
-                }
-
-                Terminal::Return { value, id, .. } => {
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::Return { value: *value, id: *id },
-                            label: None,
-                            span: terminal_source_span,
-                        },
-                    )));
-                }
-
-                Terminal::Throw { value, id, .. } => {
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::Throw { value: *value, id: *id },
-                            label: None,
-                            span: terminal_source_span,
-                        },
-                    )));
-                }
-
-                Terminal::Unreachable { .. } => {
-                    // noop
-                }
-
-                Terminal::Branch { test, consequent, alternate, id, .. } => {
-                    let alloc = self.env.allocator;
-                    let consequent_block = if self.cx.is_scheduled(*consequent) {
-                        if let Some(stmt) =
-                            self.visit_break(*consequent, *id, terminal_source_span)?
-                        {
-                            ArenaVec::from_iter_in([stmt], &alloc)
+                    Terminal::Scope { fallthrough, block: scope_block, scope, .. } => {
+                        let fallthrough_id = if !self.cx.is_scheduled(*fallthrough) {
+                            Some(*fallthrough)
                         } else {
-                            ArenaVec::new_in(&alloc)
+                            None
+                        };
+                        if let Some(ft) = fallthrough_id {
+                            schedule_ids.push(self.cx.schedule(ft, "if")?);
+                            self.cx.scope_fallthroughs.insert(ft);
                         }
-                    } else {
-                        self.traverse_block(*consequent)?
-                    };
 
-                    if self.cx.is_scheduled(*alternate) {
-                        return Err(diagnostics::invariant_unexpected_branch_where_alternate_already_scheduled());
-                    }
-                    let alternate_block = self.traverse_block(*alternate)?;
+                        if self.cx.is_scheduled(*scope_block) {
+                            return Err(
+                                diagnostics::invariant_unexpected_scope_where_block_already_scheduled(),
+                            );
+                        }
 
-                    block_value.push(ReactiveStatement::Terminal(self.box_in(
-                        ReactiveTerminalStatement {
-                            terminal: ReactiveTerminal::If {
-                                test: *test,
-                                consequent: consequent_block,
-                                alternate: Some(alternate_block),
-                                consequent_span: None,
-                                alternate_span: None,
-                                id: *id,
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::ScopeBody {
+                                scope: *scope,
+                                fallthrough_id,
+                                schedule_ids,
                             },
-                            label: None,
-                            span: terminal_source_span,
-                        },
-                    )));
+                        });
+                        next_block = Some(*scope_block);
+                    }
+
+                    Terminal::PrunedScope { fallthrough, block: scope_block, scope, .. } => {
+                        let fallthrough_id = if !self.cx.is_scheduled(*fallthrough) {
+                            Some(*fallthrough)
+                        } else {
+                            None
+                        };
+                        if let Some(ft) = fallthrough_id {
+                            schedule_ids.push(self.cx.schedule(ft, "if")?);
+                            self.cx.scope_fallthroughs.insert(ft);
+                        }
+
+                        if self.cx.is_scheduled(*scope_block) {
+                            return Err(
+                                diagnostics::invariant_unexpected_scope_where_block_already_scheduled_2(),
+                            );
+                        }
+
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::PrunedScopeBody {
+                                scope: *scope,
+                                fallthrough_id,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(*scope_block);
+                    }
+
+                    Terminal::Return { value, id, .. } => {
+                        cur_block_value.push(ReactiveStatement::Terminal(self.box_in(
+                            ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::Return { value: *value, id: *id },
+                                label: None,
+                                span: terminal_source_span,
+                            },
+                        )));
+                    }
+
+                    Terminal::Throw { value, id, .. } => {
+                        cur_block_value.push(ReactiveStatement::Terminal(self.box_in(
+                            ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::Throw { value: *value, id: *id },
+                                label: None,
+                                span: terminal_source_span,
+                            },
+                        )));
+                    }
+
+                    Terminal::Unreachable { .. } => {}
+
+                    Terminal::Branch { test, consequent, alternate, id, .. } => {
+                        let alloc = self.env.allocator;
+                        if self.cx.is_scheduled(*consequent) {
+                            let consequent_block = if let Some(stmt) =
+                                self.visit_break(*consequent, *id, terminal_source_span)?
+                            {
+                                ArenaVec::from_iter_in([stmt], &alloc)
+                            } else {
+                                ArenaVec::new_in(&alloc)
+                            };
+                            if self.cx.is_scheduled(*alternate) {
+                                return Err(diagnostics::invariant_unexpected_branch_where_alternate_already_scheduled());
+                            }
+                            let parent_value = std::mem::replace(
+                                &mut cur_block_value,
+                                ArenaVec::new_in(&self.env.allocator),
+                            );
+                            frames.push(BlockFrame {
+                                block_value: parent_value,
+                                pending: PendingBlockTerminal::BranchAlternate {
+                                    test: *test,
+                                    consequent_block,
+                                    id: *id,
+                                    span: terminal_source_span,
+                                },
+                            });
+                            next_block = Some(*alternate);
+                        } else {
+                            let parent_value = std::mem::replace(
+                                &mut cur_block_value,
+                                ArenaVec::new_in(&self.env.allocator),
+                            );
+                            frames.push(BlockFrame {
+                                block_value: parent_value,
+                                pending: PendingBlockTerminal::BranchConsequent {
+                                    test: *test,
+                                    alternate: *alternate,
+                                    id: *id,
+                                    span: terminal_source_span,
+                                },
+                            });
+                            next_block = Some(*consequent);
+                        }
+                    }
                 }
+            } else if let Some(frame) = frames.pop() {
+                let completed_child = cur_block_value;
+                cur_block_value = frame.block_value;
+                match frame.pending {
+                    PendingBlockTerminal::IfConsequent {
+                        test,
+                        consequent_span,
+                        alternate_id,
+                        alternate_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        if let Some(alt) = alternate_id {
+                            if self.cx.is_scheduled(alt) {
+                                return Err(diagnostics::if_alternate_already_scheduled(
+                                    alt.index(),
+                                ));
+                            }
+                            let parent_value = std::mem::replace(
+                                &mut cur_block_value,
+                                ArenaVec::new_in(&self.env.allocator),
+                            );
+                            frames.push(BlockFrame {
+                                block_value: parent_value,
+                                pending: PendingBlockTerminal::IfAlternate {
+                                    test,
+                                    consequent_block: completed_child,
+                                    consequent_span,
+                                    alternate_span,
+                                    fallthrough_id,
+                                    id,
+                                    span,
+                                    schedule_ids,
+                                },
+                            });
+                            next_block = Some(alt);
+                        } else {
+                            self.cx.unschedule_all(&schedule_ids)?;
+                            cur_block_value.push(ReactiveStatement::Terminal(
+                                self.box_in(ReactiveTerminalStatement {
+                                    terminal: ReactiveTerminal::If {
+                                        test,
+                                        consequent: completed_child,
+                                        consequent_span,
+                                        alternate: None,
+                                        alternate_span,
+                                        id,
+                                    },
+                                    label: fallthrough_id
+                                        .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                    span,
+                                }),
+                            ));
+                            next_block = fallthrough_id;
+                        }
+                    }
+
+                    PendingBlockTerminal::IfAlternate {
+                        test,
+                        consequent_block,
+                        consequent_span,
+                        alternate_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::If {
+                                    test,
+                                    consequent: consequent_block,
+                                    consequent_span,
+                                    alternate: Some(completed_child),
+                                    alternate_span,
+                                    id,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::SwitchCase {
+                        test,
+                        cases_rev,
+                        mut next_idx,
+                        mut reactive_cases,
+                        current_case,
+                        fallthrough,
+                        fallthrough_id,
+                        id,
+                        span,
+                        mut schedule_ids,
+                    } => {
+                        let case_schedule_id = self.cx.schedule(current_case.block, "case")?;
+                        schedule_ids.push(case_schedule_id);
+                        reactive_cases.push(ReactiveSwitchCase {
+                            test: current_case.test,
+                            block: Some(completed_child),
+                            span: current_case.span,
+                        });
+
+                        let mut next_case: Option<Case> = None;
+                        while next_idx < cases_rev.len() {
+                            let case = cases_rev[next_idx];
+                            next_idx += 1;
+                            if self.cx.is_scheduled(case.block) {
+                                if case.block != fallthrough {
+                                    return Err(diagnostics::invariant_unexpected_switch_where_case_already_scheduled_and_block_not_fallthrough());
+                                }
+                                continue;
+                            }
+                            next_case = Some(case);
+                            break;
+                        }
+
+                        if let Some(case) = next_case {
+                            let parent_value = std::mem::replace(
+                                &mut cur_block_value,
+                                ArenaVec::new_in(&self.env.allocator),
+                            );
+                            frames.push(BlockFrame {
+                                block_value: parent_value,
+                                pending: PendingBlockTerminal::SwitchCase {
+                                    test,
+                                    cases_rev,
+                                    next_idx,
+                                    reactive_cases,
+                                    current_case: case,
+                                    fallthrough,
+                                    fallthrough_id,
+                                    id,
+                                    span,
+                                    schedule_ids,
+                                },
+                            });
+                            next_block = Some(case.block);
+                        } else {
+                            reactive_cases.reverse();
+                            self.cx.unschedule_all(&schedule_ids)?;
+                            cur_block_value.push(ReactiveStatement::Terminal(
+                                self.box_in(ReactiveTerminalStatement {
+                                    terminal: ReactiveTerminal::Switch {
+                                        test,
+                                        cases: reactive_cases,
+                                        id,
+                                    },
+                                    label: fallthrough_id
+                                        .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                    span,
+                                }),
+                            ));
+                            next_block = fallthrough_id;
+                        }
+                    }
+
+                    PendingBlockTerminal::DoWhileBody {
+                        loop_block_span,
+                        test,
+                        term_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        let test_result = self.visit_value_block(test, term_span, None)?;
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::DoWhile {
+                                    loop_block: completed_child,
+                                    loop_block_span,
+                                    test: test_result.value,
+                                    id,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::WhileBody {
+                        test_value,
+                        loop_block_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::While {
+                                    test: test_value,
+                                    loop_block: completed_child,
+                                    loop_block_span,
+                                    id,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::ForBody {
+                        init_value,
+                        test_value,
+                        update_value,
+                        loop_block_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::For {
+                                    init: init_value,
+                                    test: test_value,
+                                    update: update_value,
+                                    loop_block: completed_child,
+                                    loop_block_span,
+                                    id,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::ForOfBody {
+                        init_value,
+                        test_value,
+                        loop_block_span,
+                        left_span,
+                        term_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::ForOf {
+                                    init: init_value,
+                                    test: test_value,
+                                    loop_block: completed_child,
+                                    loop_block_span,
+                                    left_span,
+                                    id,
+                                    span: term_span,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::ForInBody {
+                        init_value,
+                        loop_block_span,
+                        left_span,
+                        term_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::ForIn {
+                                    init: init_value,
+                                    loop_block: completed_child,
+                                    loop_block_span,
+                                    left_span,
+                                    id,
+                                    span: term_span,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::LabelBody {
+                        block_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::Label {
+                                    block: completed_child,
+                                    block_span,
+                                    id,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::TryBody {
+                        block_span,
+                        handler_binding,
+                        handler,
+                        handler_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::TryHandler {
+                                try_body: completed_child,
+                                block_span,
+                                handler_binding,
+                                handler_span,
+                                fallthrough_id,
+                                id,
+                                span,
+                                schedule_ids,
+                            },
+                        });
+                        next_block = Some(handler);
+                    }
+
+                    PendingBlockTerminal::TryHandler {
+                        try_body,
+                        block_span,
+                        handler_binding,
+                        handler_span,
+                        fallthrough_id,
+                        id,
+                        span,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Terminal(
+                            self.box_in(ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::Try {
+                                    block: try_body,
+                                    block_span,
+                                    handler_binding,
+                                    handler: completed_child,
+                                    handler_span,
+                                    id,
+                                },
+                                label: fallthrough_id
+                                    .map(|ft| ReactiveLabel { id: ft, implicit: false }),
+                                span,
+                            }),
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::ScopeBody { scope, fallthrough_id, schedule_ids } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::Scope(ReactiveScopeBlock {
+                            scope,
+                            instructions: completed_child,
+                        }));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::PrunedScopeBody {
+                        scope,
+                        fallthrough_id,
+                        schedule_ids,
+                    } => {
+                        self.cx.unschedule_all(&schedule_ids)?;
+                        cur_block_value.push(ReactiveStatement::PrunedScope(
+                            PrunedReactiveScopeBlock { scope, instructions: completed_child },
+                        ));
+                        next_block = fallthrough_id;
+                    }
+
+                    PendingBlockTerminal::BranchConsequent { test, alternate, id, span } => {
+                        if self.cx.is_scheduled(alternate) {
+                            return Err(diagnostics::invariant_unexpected_branch_where_alternate_already_scheduled());
+                        }
+                        let parent_value = std::mem::replace(
+                            &mut cur_block_value,
+                            ArenaVec::new_in(&self.env.allocator),
+                        );
+                        frames.push(BlockFrame {
+                            block_value: parent_value,
+                            pending: PendingBlockTerminal::BranchAlternate {
+                                test,
+                                consequent_block: completed_child,
+                                id,
+                                span,
+                            },
+                        });
+                        next_block = Some(alternate);
+                    }
+
+                    PendingBlockTerminal::BranchAlternate { test, consequent_block, id, span } => {
+                        cur_block_value.push(ReactiveStatement::Terminal(self.box_in(
+                            ReactiveTerminalStatement {
+                                terminal: ReactiveTerminal::If {
+                                    test,
+                                    consequent: consequent_block,
+                                    alternate: Some(completed_child),
+                                    consequent_span: None,
+                                    alternate_span: None,
+                                    id,
+                                },
+                                label: None,
+                                span,
+                            },
+                        )));
+                    }
+                }
+            } else {
+                *root_block_value = cur_block_value;
+                return Ok(());
             }
-            match next_block {
-                Some(nb) => block_id = nb,
-                None => return Ok(()),
-            }
-        } // end loop
+        }
     }
 
     // =========================================================================
@@ -987,132 +1460,414 @@ impl<'a, 'b, 'h> Driver<'a, 'b, 'h> {
         span: Option<Span>,
         fallthrough: Option<BlockId>,
     ) -> Result<ValueBlockResult<'a>, OxcDiagnostic> {
-        let block = &self.hir.body.blocks[&block_id];
-        let block_id_val = block.id;
-        let terminal = block.terminal.clone_in(self.env.allocator);
-        let instructions: Vec<_> = block.instructions.iter().copied().collect();
+        let mut frames = Vec::new();
+        match self.run_value_block_machine(
+            ValueMachineStart::Block { block_id, span, fallthrough },
+            &mut frames,
+        )? {
+            ValueMachineOutput::Block(res) => Ok(res),
+            ValueMachineOutput::Terminal(_) => unreachable!(),
+        }
+    }
 
-        // If we've reached the fallthrough, stop
-        if let Some(ft) = fallthrough
-            && block_id == ft
-        {
-            return Err(diagnostics::unexpected_value_block_fallthrough(block_id.index()));
+    fn visit_value_block_terminal(
+        &mut self,
+        terminal: &Terminal<'a>,
+    ) -> Result<ValueTerminalResult<'a>, OxcDiagnostic> {
+        let mut frames = Vec::new();
+        match self.run_value_block_machine(ValueMachineStart::Terminal(terminal), &mut frames)? {
+            ValueMachineOutput::Terminal(res) => Ok(res),
+            ValueMachineOutput::Block(_) => unreachable!(),
+        }
+    }
+
+    fn run_value_block_machine(
+        &mut self,
+        start: ValueMachineStart<'_, 'a>,
+        frames: &mut Vec<ValueFrame<'a>>,
+    ) -> Result<ValueMachineOutput<'a>, OxcDiagnostic> {
+        enum PendingStep<'a> {
+            EvalBlock { block_id: BlockId, span: Option<Span>, fallthrough: Option<BlockId> },
+            GotBlock(ValueBlockResult<'a>),
+            GotTerminal(ValueTerminalResult<'a>, Option<AfterValueTerminal>),
         }
 
-        match &terminal {
-            Terminal::Branch { test, id: term_id, .. } => {
-                if instructions.is_empty() {
-                    Ok(ValueBlockResult {
-                        block: block_id_val,
-                        place: *test,
-                        value: ReactiveValue::Instruction(InstructionValue::LoadLocal {
-                            place: *test,
-                            span: test.span,
-                        }),
-                        id: *term_id,
-                    })
-                } else {
-                    Ok(self.extract_value_block_result(&instructions, block_id_val))
-                }
+        let mut step = match start {
+            ValueMachineStart::Block { block_id, span, fallthrough } => {
+                PendingStep::EvalBlock { block_id, span, fallthrough }
             }
-            Terminal::Goto { .. } => {
-                if instructions.is_empty() {
-                    // There is no source instruction to point at. Let the
-                    // program-level compact function fallback supply the label
-                    // instead of highlighting the enclosing loop/body span.
-                    return Err(diagnostics::empty_goto(block_id.index(), None));
-                }
-                Ok(self.extract_value_block_result(&instructions, block_id_val))
+            ValueMachineStart::Terminal(terminal) => {
+                let (block_id, span, fallthrough) =
+                    Self::push_value_terminal_frame(terminal, None, frames)?;
+                PendingStep::EvalBlock { block_id, span, fallthrough }
             }
-            Terminal::MaybeThrow { continuation, .. } => {
-                let continuation_id = *continuation;
-                let continuation_block = self.cx.block(continuation_id);
-                let cont_instructions_empty = continuation_block.instructions.is_empty();
-                let cont_is_goto = matches!(continuation_block.terminal, Terminal::Goto { .. });
-                let cont_block_id = continuation_block.id;
+        };
 
-                if cont_instructions_empty && cont_is_goto {
-                    Ok(self.extract_value_block_result(&instructions, cont_block_id))
-                } else {
-                    let continuation =
-                        self.visit_value_block(continuation_id, span, fallthrough)?;
-                    Ok(self.wrap_with_sequence(&instructions, continuation))
-                }
-            }
-            _ => {
-                // Value block ended in a value terminal, recurse to get the value
-                // of that terminal and stitch them together in a sequence.
-                // TS: visitValueBlock(init.fallthrough, span) — does NOT propagate fallthrough
-                let init = self.visit_value_block_terminal(&terminal)?;
-                let init_fallthrough = init.fallthrough;
-                // Unlike the TS implementation, a value terminal at the end of a value
-                // block (such as a `for`-update sequence expression `x = x + (c ? 1 : 2), x`)
-                // can leave an empty fallthrough `Goto` block when the trailing unnamed-
-                // temporary load is elided. Mirror the `MaybeThrow` arm above and return
-                // `init` directly instead of failing with `empty_goto`.
-                let fallthrough_block = self.cx.block(init_fallthrough);
-                if fallthrough_block.instructions.is_empty()
-                    && matches!(fallthrough_block.terminal, Terminal::Goto { .. })
-                {
-                    return Ok(self.wrap_with_sequence(
-                        &instructions,
-                        ValueBlockResult {
-                            block: init_fallthrough,
-                            place: init.place,
-                            value: init.value,
-                            id: init.id,
-                        },
-                    ));
-                }
-                let init_instr = ReactiveInstruction {
-                    id: init.id,
-                    lvalue: Some(init.place),
-                    value: init.value,
-                    span,
-                };
-                let final_result = self.visit_value_block(init_fallthrough, span, None)?;
+        loop {
+            match step {
+                PendingStep::EvalBlock { block_id, span, fallthrough } => {
+                    let block = &self.hir.body.blocks[&block_id];
+                    let block_id_val = block.id;
+                    let terminal = block.terminal.clone_in(self.env.allocator);
+                    let instructions: Vec<_> = block.instructions.iter().copied().collect();
 
-                // Combine block instructions + init instruction, then wrap
-                let alloc = self.env.allocator;
-                let mut all_instrs: ArenaVec<'a, ReactiveInstruction<'a>> = ArenaVec::from_iter_in(
-                    instructions.iter().map(|iid| {
-                        let instr = &self.hir.instructions[iid.index()];
-                        ReactiveInstruction {
-                            id: instr.id,
-                            lvalue: Some(instr.lvalue),
-                            value: ReactiveValue::Instruction(instr.value.clone_in(alloc)),
-                            span: instr.span,
+                    if let Some(ft) = fallthrough
+                        && block_id == ft
+                    {
+                        return Err(diagnostics::unexpected_value_block_fallthrough(
+                            block_id.index(),
+                        ));
+                    }
+
+                    match &terminal {
+                        Terminal::Branch { test, id: term_id, .. } => {
+                            let res = if instructions.is_empty() {
+                                ValueBlockResult {
+                                    block: block_id_val,
+                                    place: *test,
+                                    value: ReactiveValue::Instruction(
+                                        InstructionValue::LoadLocal {
+                                            place: *test,
+                                            span: test.span,
+                                        },
+                                    ),
+                                    id: *term_id,
+                                }
+                            } else {
+                                self.extract_value_block_result(&instructions, block_id_val)
+                            };
+                            step = PendingStep::GotBlock(res);
                         }
-                    }),
-                    &alloc,
-                );
-                all_instrs.push(init_instr);
+                        Terminal::Goto { .. } => {
+                            if instructions.is_empty() {
+                                return Err(diagnostics::empty_goto(block_id.index(), None));
+                            }
+                            step = PendingStep::GotBlock(
+                                self.extract_value_block_result(&instructions, block_id_val),
+                            );
+                        }
+                        Terminal::MaybeThrow { continuation, .. } => {
+                            let continuation_id = *continuation;
+                            let continuation_block = self.cx.block(continuation_id);
+                            let cont_instructions_empty =
+                                continuation_block.instructions.is_empty();
+                            let cont_is_goto =
+                                matches!(continuation_block.terminal, Terminal::Goto { .. });
+                            let cont_block_id = continuation_block.id;
 
-                if all_instrs.is_empty() {
-                    Ok(final_result)
-                } else {
-                    Ok(ValueBlockResult {
-                        block: final_result.block,
-                        place: final_result.place,
-                        value: ReactiveValue::SequenceExpression {
-                            instructions: all_instrs,
-                            id: final_result.id,
-                            value: self.box_in(final_result.value),
-                        },
-                        id: final_result.id,
-                    })
+                            if cont_instructions_empty && cont_is_goto {
+                                step = PendingStep::GotBlock(
+                                    self.extract_value_block_result(&instructions, cont_block_id),
+                                );
+                            } else {
+                                frames.push(ValueFrame::MaybeThrowCont { instructions });
+                                step = PendingStep::EvalBlock {
+                                    block_id: continuation_id,
+                                    span,
+                                    fallthrough,
+                                };
+                            }
+                        }
+                        _ => {
+                            let outer = Some(AfterValueTerminal { instructions, span });
+                            let (child_block, child_span, child_ft) =
+                                Self::push_value_terminal_frame(&terminal, outer, frames)?;
+                            step = PendingStep::EvalBlock {
+                                block_id: child_block,
+                                span: child_span,
+                                fallthrough: child_ft,
+                            };
+                        }
+                    }
+                }
+                PendingStep::GotBlock(result) => {
+                    let Some(frame) = frames.pop() else {
+                        return Ok(ValueMachineOutput::Block(result));
+                    };
+                    match frame {
+                        ValueFrame::MaybeThrowCont { instructions } => {
+                            step = PendingStep::GotBlock(
+                                self.wrap_with_sequence(&instructions, result),
+                            );
+                        }
+                        ValueFrame::AfterInitFallthrough { instructions, init_instr } => {
+                            let alloc = self.env.allocator;
+                            let mut all_instrs: ArenaVec<'a, ReactiveInstruction<'a>> =
+                                ArenaVec::from_iter_in(
+                                    instructions.iter().map(|iid| {
+                                        let instr = &self.hir.instructions[iid.index()];
+                                        ReactiveInstruction {
+                                            id: instr.id,
+                                            lvalue: Some(instr.lvalue),
+                                            value: ReactiveValue::Instruction(
+                                                instr.value.clone_in(alloc),
+                                            ),
+                                            span: instr.span,
+                                        }
+                                    }),
+                                    &alloc,
+                                );
+                            all_instrs.push(init_instr);
+                            let res = if all_instrs.is_empty() {
+                                result
+                            } else {
+                                ValueBlockResult {
+                                    block: result.block,
+                                    place: result.place,
+                                    value: ReactiveValue::SequenceExpression {
+                                        instructions: all_instrs,
+                                        id: result.id,
+                                        value: self.box_in(result.value),
+                                    },
+                                    id: result.id,
+                                }
+                            };
+                            step = PendingStep::GotBlock(res);
+                        }
+                        ValueFrame::Sequence { fallthrough, id, outer } => {
+                            step = PendingStep::GotTerminal(
+                                ValueTerminalResult {
+                                    value: result.value,
+                                    place: result.place,
+                                    fallthrough,
+                                    id,
+                                },
+                                outer,
+                            );
+                        }
+                        ValueFrame::OptionalTest { optional, fallthrough, id, span, outer } => {
+                            let test_result = self.finish_test_block(result, "optional")?;
+                            let consequent = test_result.consequent;
+                            frames.push(ValueFrame::OptionalConsequent {
+                                optional,
+                                test_result,
+                                fallthrough,
+                                id,
+                                outer,
+                            });
+                            step = PendingStep::EvalBlock {
+                                block_id: consequent,
+                                span,
+                                fallthrough: Some(fallthrough),
+                            };
+                        }
+                        ValueFrame::OptionalConsequent {
+                            optional,
+                            test_result,
+                            fallthrough,
+                            id,
+                            outer,
+                        } => {
+                            let call = ReactiveValue::SequenceExpression {
+                                instructions: ArenaVec::from_iter_in(
+                                    [ReactiveInstruction {
+                                        id: test_result.test.id,
+                                        lvalue: Some(test_result.test.place),
+                                        value: test_result.test.value,
+                                        span: test_result.branch_span,
+                                    }],
+                                    &self.env.allocator,
+                                ),
+                                id: result.id,
+                                value: self.box_in(result.value),
+                            };
+                            step = PendingStep::GotTerminal(
+                                ValueTerminalResult {
+                                    place: result.place,
+                                    value: ReactiveValue::OptionalExpression {
+                                        optional,
+                                        value: self.box_in(call),
+                                    },
+                                    fallthrough,
+                                    id,
+                                },
+                                outer,
+                            );
+                        }
+                        ValueFrame::LogicalTest { operator, fallthrough, id, span, outer } => {
+                            let test_result = self.finish_test_block(result, "logical")?;
+                            let consequent = test_result.consequent;
+                            frames.push(ValueFrame::LogicalLeft {
+                                operator,
+                                test_result,
+                                fallthrough,
+                                id,
+                                span,
+                                outer,
+                            });
+                            step = PendingStep::EvalBlock {
+                                block_id: consequent,
+                                span,
+                                fallthrough: Some(fallthrough),
+                            };
+                        }
+                        ValueFrame::LogicalLeft {
+                            operator,
+                            test_result,
+                            fallthrough,
+                            id,
+                            span,
+                            outer,
+                        } => {
+                            let alternate = test_result.alternate;
+                            frames.push(ValueFrame::LogicalRight {
+                                operator,
+                                test_result,
+                                left_final: result,
+                                fallthrough,
+                                id,
+                                span,
+                                outer,
+                            });
+                            step = PendingStep::EvalBlock {
+                                block_id: alternate,
+                                span,
+                                fallthrough: Some(fallthrough),
+                            };
+                        }
+                        ValueFrame::LogicalRight {
+                            operator,
+                            test_result,
+                            left_final,
+                            fallthrough,
+                            id,
+                            span,
+                            outer,
+                        } => {
+                            let left = ReactiveValue::SequenceExpression {
+                                instructions: ArenaVec::from_iter_in(
+                                    [ReactiveInstruction {
+                                        id: test_result.test.id,
+                                        lvalue: Some(test_result.test.place),
+                                        value: test_result.test.value,
+                                        span,
+                                    }],
+                                    &self.env.allocator,
+                                ),
+                                id: left_final.id,
+                                value: self.box_in(left_final.value),
+                            };
+                            step = PendingStep::GotTerminal(
+                                ValueTerminalResult {
+                                    place: left_final.place,
+                                    value: ReactiveValue::LogicalExpression {
+                                        operator,
+                                        left: self.box_in(left),
+                                        right: self.box_in(result.value),
+                                    },
+                                    fallthrough,
+                                    id,
+                                },
+                                outer,
+                            );
+                        }
+                        ValueFrame::TernaryTest { fallthrough, id, span, outer } => {
+                            let test_result = self.finish_test_block(result, "ternary")?;
+                            let consequent = test_result.consequent;
+                            frames.push(ValueFrame::TernaryConsequent {
+                                test_result,
+                                fallthrough,
+                                id,
+                                span,
+                                outer,
+                            });
+                            step = PendingStep::EvalBlock {
+                                block_id: consequent,
+                                span,
+                                fallthrough: Some(fallthrough),
+                            };
+                        }
+                        ValueFrame::TernaryConsequent {
+                            test_result,
+                            fallthrough,
+                            id,
+                            span,
+                            outer,
+                        } => {
+                            let alternate = test_result.alternate;
+                            frames.push(ValueFrame::TernaryAlternate {
+                                test_result,
+                                consequent: result,
+                                fallthrough,
+                                id,
+                                outer,
+                            });
+                            step = PendingStep::EvalBlock {
+                                block_id: alternate,
+                                span,
+                                fallthrough: Some(fallthrough),
+                            };
+                        }
+                        ValueFrame::TernaryAlternate {
+                            test_result,
+                            consequent,
+                            fallthrough,
+                            id,
+                            outer,
+                        } => {
+                            step = PendingStep::GotTerminal(
+                                ValueTerminalResult {
+                                    place: consequent.place,
+                                    value: ReactiveValue::ConditionalExpression {
+                                        test: self.box_in(test_result.test.value),
+                                        consequent: self.box_in(consequent.value),
+                                        alternate: self.box_in(result.value),
+                                    },
+                                    fallthrough,
+                                    id,
+                                },
+                                outer,
+                            );
+                        }
+                    }
+                }
+                PendingStep::GotTerminal(init, outer) => {
+                    let Some(AfterValueTerminal { instructions, span }) = outer else {
+                        return Ok(ValueMachineOutput::Terminal(init));
+                    };
+                    let init_fallthrough = init.fallthrough;
+                    // Unlike the TS implementation, a value terminal at the end of a value
+                    // block (such as a `for`-update sequence expression `x = x + (c ? 1 : 2), x`)
+                    // can leave an empty fallthrough `Goto` block when the trailing unnamed-
+                    // temporary load is elided. Mirror the `MaybeThrow` arm above and return
+                    // `init` directly instead of failing with `empty_goto`.
+                    let fallthrough_block = self.cx.block(init_fallthrough);
+                    if fallthrough_block.instructions.is_empty()
+                        && matches!(fallthrough_block.terminal, Terminal::Goto { .. })
+                    {
+                        step = PendingStep::GotBlock(self.wrap_with_sequence(
+                            &instructions,
+                            ValueBlockResult {
+                                block: init_fallthrough,
+                                place: init.place,
+                                value: init.value,
+                                id: init.id,
+                            },
+                        ));
+                    } else {
+                        let init_instr = ReactiveInstruction {
+                            id: init.id,
+                            lvalue: Some(init.place),
+                            value: init.value,
+                            span,
+                        };
+                        frames.push(ValueFrame::AfterInitFallthrough { instructions, init_instr });
+                        step = PendingStep::EvalBlock {
+                            block_id: init_fallthrough,
+                            span,
+                            fallthrough: None,
+                        };
+                    }
                 }
             }
         }
     }
 
-    fn visit_test_block(
-        &mut self,
-        test_block_id: BlockId,
-        span: Option<Span>,
+    fn finish_test_block(
+        &self,
+        test: ValueBlockResult<'a>,
         terminal_kind: &str,
     ) -> Result<TestBlockResult<'a>, OxcDiagnostic> {
-        let test = self.visit_value_block(test_block_id, span, None)?;
         let test_block = &self.hir.body.blocks[&test.block];
         match &test_block.terminal {
             Terminal::Branch { consequent, alternate, span: branch_span, .. } => {
@@ -1127,99 +1882,52 @@ impl<'a, 'b, 'h> Driver<'a, 'b, 'h> {
         }
     }
 
-    fn visit_value_block_terminal(
-        &mut self,
-        terminal: &Terminal,
-    ) -> Result<ValueTerminalResult<'a>, OxcDiagnostic> {
+    fn push_value_terminal_frame(
+        terminal: &Terminal<'a>,
+        outer: Option<AfterValueTerminal>,
+        frames: &mut Vec<ValueFrame<'a>>,
+    ) -> Result<(BlockId, Option<Span>, Option<BlockId>), OxcDiagnostic> {
         match terminal {
             Terminal::Sequence { block, fallthrough, id, span } => {
-                let block_result = self.visit_value_block(*block, *span, Some(*fallthrough))?;
-                Ok(ValueTerminalResult {
-                    value: block_result.value,
-                    place: block_result.place,
-                    fallthrough: *fallthrough,
-                    id: *id,
-                })
+                frames.push(ValueFrame::Sequence { fallthrough: *fallthrough, id: *id, outer });
+                Ok((*block, *span, Some(*fallthrough)))
             }
             Terminal::Optional { optional, test, fallthrough, id, span } => {
-                let test_result = self.visit_test_block(*test, *span, "optional")?;
-                let consequent =
-                    self.visit_value_block(test_result.consequent, *span, Some(*fallthrough))?;
-                let call = ReactiveValue::SequenceExpression {
-                    instructions: ArenaVec::from_iter_in(
-                        [ReactiveInstruction {
-                            id: test_result.test.id,
-                            lvalue: Some(test_result.test.place),
-                            value: test_result.test.value,
-                            span: test_result.branch_span,
-                        }],
-                        &self.env.allocator,
-                    ),
-                    id: consequent.id,
-                    value: self.box_in(consequent.value),
-                };
-                Ok(ValueTerminalResult {
-                    place: consequent.place,
-                    value: ReactiveValue::OptionalExpression {
-                        optional: *optional,
-                        value: self.box_in(call),
-                    },
+                frames.push(ValueFrame::OptionalTest {
+                    optional: *optional,
                     fallthrough: *fallthrough,
                     id: *id,
-                })
+                    span: *span,
+                    outer,
+                });
+                Ok((*test, *span, None))
             }
             Terminal::Logical { operator, test, fallthrough, id, span } => {
-                let test_result = self.visit_test_block(*test, *span, "logical")?;
-                let left_final =
-                    self.visit_value_block(test_result.consequent, *span, Some(*fallthrough))?;
-                let left = ReactiveValue::SequenceExpression {
-                    instructions: ArenaVec::from_iter_in(
-                        [ReactiveInstruction {
-                            id: test_result.test.id,
-                            lvalue: Some(test_result.test.place),
-                            value: test_result.test.value,
-                            span: *span,
-                        }],
-                        &self.env.allocator,
-                    ),
-                    id: left_final.id,
-                    value: self.box_in(left_final.value),
-                };
-                let right =
-                    self.visit_value_block(test_result.alternate, *span, Some(*fallthrough))?;
-                Ok(ValueTerminalResult {
-                    place: left_final.place,
-                    value: ReactiveValue::LogicalExpression {
-                        operator: *operator,
-                        left: self.box_in(left),
-                        right: self.box_in(right.value),
-                    },
+                frames.push(ValueFrame::LogicalTest {
+                    operator: *operator,
                     fallthrough: *fallthrough,
                     id: *id,
-                })
+                    span: *span,
+                    outer,
+                });
+                Ok((*test, *span, None))
             }
             Terminal::Ternary { test, fallthrough, id, span } => {
-                let test_result = self.visit_test_block(*test, *span, "ternary")?;
-                let consequent =
-                    self.visit_value_block(test_result.consequent, *span, Some(*fallthrough))?;
-                let alternate =
-                    self.visit_value_block(test_result.alternate, *span, Some(*fallthrough))?;
-                Ok(ValueTerminalResult {
-                    place: consequent.place,
-                    value: ReactiveValue::ConditionalExpression {
-                        test: self.box_in(test_result.test.value),
-                        consequent: self.box_in(consequent.value),
-                        alternate: self.box_in(alternate.value),
-                    },
+                frames.push(ValueFrame::TernaryTest {
                     fallthrough: *fallthrough,
                     id: *id,
-                })
+                    span: *span,
+                    outer,
+                });
+                Ok((*test, *span, None))
             }
-            Terminal::MaybeThrow { .. } => Err(diagnostics::invariant_unexpected_maybe_throw_visit_value_block_terminal()),
-            Terminal::Label { .. } => Err(diagnostics::todo_support_labeled_statements_combined_value_blocks_not_yet_implemented()),
-            _ => {
-                Err(diagnostics::invariant_unsupported_terminal_kind_value_block())
+            Terminal::MaybeThrow { .. } => {
+                Err(diagnostics::invariant_unexpected_maybe_throw_visit_value_block_terminal())
             }
+            Terminal::Label { .. } => Err(
+                diagnostics::todo_support_labeled_statements_combined_value_blocks_not_yet_implemented(),
+            ),
+            _ => Err(diagnostics::invariant_unsupported_terminal_kind_value_block()),
         }
     }
 
@@ -1423,6 +2131,231 @@ impl<'a, 'b, 'h> Driver<'a, 'b, 'h> {
 // =============================================================================
 // Helper types
 // =============================================================================
+
+struct BlockFrame<'a> {
+    block_value: ReactiveBlock<'a>,
+    pending: PendingBlockTerminal<'a>,
+}
+
+enum PendingBlockTerminal<'a> {
+    IfConsequent {
+        test: Place,
+        consequent_span: Option<Span>,
+        alternate_id: Option<BlockId>,
+        alternate_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    IfAlternate {
+        test: Place,
+        consequent_block: ReactiveBlock<'a>,
+        consequent_span: Option<Span>,
+        alternate_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    SwitchCase {
+        test: Place,
+        cases_rev: Vec<Case>,
+        next_idx: usize,
+        reactive_cases: ArenaVec<'a, ReactiveSwitchCase<'a>>,
+        current_case: Case,
+        fallthrough: BlockId,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    DoWhileBody {
+        loop_block_span: Option<Span>,
+        test: BlockId,
+        term_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    WhileBody {
+        test_value: ReactiveValue<'a>,
+        loop_block_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    ForBody {
+        init_value: ReactiveValue<'a>,
+        test_value: ReactiveValue<'a>,
+        update_value: Option<ReactiveValue<'a>>,
+        loop_block_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    ForOfBody {
+        init_value: ReactiveValue<'a>,
+        test_value: ReactiveValue<'a>,
+        loop_block_span: Option<Span>,
+        left_span: Option<Span>,
+        term_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    ForInBody {
+        init_value: ReactiveValue<'a>,
+        loop_block_span: Option<Span>,
+        left_span: Option<Span>,
+        term_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    LabelBody {
+        block_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    TryBody {
+        block_span: Option<Span>,
+        handler_binding: Option<Place>,
+        handler: BlockId,
+        handler_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    TryHandler {
+        try_body: ReactiveBlock<'a>,
+        block_span: Option<Span>,
+        handler_binding: Option<Place>,
+        handler_span: Option<Span>,
+        fallthrough_id: Option<BlockId>,
+        id: EvaluationOrder,
+        span: Span,
+        schedule_ids: Vec<u32>,
+    },
+    ScopeBody {
+        scope: ScopeId,
+        fallthrough_id: Option<BlockId>,
+        schedule_ids: Vec<u32>,
+    },
+    PrunedScopeBody {
+        scope: ScopeId,
+        fallthrough_id: Option<BlockId>,
+        schedule_ids: Vec<u32>,
+    },
+    BranchConsequent {
+        test: Place,
+        alternate: BlockId,
+        id: EvaluationOrder,
+        span: Span,
+    },
+    BranchAlternate {
+        test: Place,
+        consequent_block: ReactiveBlock<'a>,
+        id: EvaluationOrder,
+        span: Span,
+    },
+}
+
+enum ValueMachineStart<'t, 'a> {
+    Block { block_id: BlockId, span: Option<Span>, fallthrough: Option<BlockId> },
+    Terminal(&'t Terminal<'a>),
+}
+
+enum ValueMachineOutput<'a> {
+    Block(ValueBlockResult<'a>),
+    Terminal(ValueTerminalResult<'a>),
+}
+
+struct AfterValueTerminal {
+    instructions: Vec<InstructionId>,
+    span: Option<Span>,
+}
+
+enum ValueFrame<'a> {
+    MaybeThrowCont {
+        instructions: Vec<InstructionId>,
+    },
+    AfterInitFallthrough {
+        instructions: Vec<InstructionId>,
+        init_instr: ReactiveInstruction<'a>,
+    },
+    Sequence {
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        outer: Option<AfterValueTerminal>,
+    },
+    OptionalTest {
+        optional: bool,
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        span: Option<Span>,
+        outer: Option<AfterValueTerminal>,
+    },
+    OptionalConsequent {
+        optional: bool,
+        test_result: TestBlockResult<'a>,
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        outer: Option<AfterValueTerminal>,
+    },
+    LogicalTest {
+        operator: LogicalOperator,
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        span: Option<Span>,
+        outer: Option<AfterValueTerminal>,
+    },
+    LogicalLeft {
+        operator: LogicalOperator,
+        test_result: TestBlockResult<'a>,
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        span: Option<Span>,
+        outer: Option<AfterValueTerminal>,
+    },
+    LogicalRight {
+        operator: LogicalOperator,
+        test_result: TestBlockResult<'a>,
+        left_final: ValueBlockResult<'a>,
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        span: Option<Span>,
+        outer: Option<AfterValueTerminal>,
+    },
+    TernaryTest {
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        span: Option<Span>,
+        outer: Option<AfterValueTerminal>,
+    },
+    TernaryConsequent {
+        test_result: TestBlockResult<'a>,
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        span: Option<Span>,
+        outer: Option<AfterValueTerminal>,
+    },
+    TernaryAlternate {
+        test_result: TestBlockResult<'a>,
+        consequent: ValueBlockResult<'a>,
+        fallthrough: BlockId,
+        id: EvaluationOrder,
+        outer: Option<AfterValueTerminal>,
+    },
+}
 
 struct ValueBlockResult<'a> {
     block: BlockId,

@@ -1469,6 +1469,12 @@ pub fn todo_member_expression_chain_too_long(span: Span, max_length: usize) -> O
 }
 
 #[cold]
+pub fn todo_nesting_depth_too_deep(span: Span, max_depth: usize) -> OxcDiagnostic {
+    diagnostic(ErrorCategory::Todo, format!("Support syntax nested deeper than {max_depth} levels"))
+        .with_label(span.primary_label("This syntax is nested too deeply"))
+}
+
+#[cold]
 pub fn blocklisted_import(module: &str, span: Span) -> OxcDiagnostic {
     diagnostic(ErrorCategory::Todo, "Import from a blocklisted module")
         .with_help(format!("Remove the import from blocklisted module `{module}`"))
