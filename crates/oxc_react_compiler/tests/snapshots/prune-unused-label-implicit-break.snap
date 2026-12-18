@@ -1,0 +1,42 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/prune-unused-label-implicit-break.js
+---
+import { c as _c } from "react/compiler-runtime";
+function Component(t0) {
+	const $ = _c(4);
+	const { items, flag } = t0;
+	let result;
+	if (!flag) {
+		result = 1;
+	} else {
+		let t1;
+		if ($[0] !== items) {
+			t1 = items.map(_temp);
+			$[0] = items;
+			$[1] = t1;
+		} else {
+			t1 = $[1];
+		}
+		result = t1.length;
+	}
+	let t1;
+	if ($[2] !== result) {
+		t1 = <div>{result}</div>;
+		$[2] = result;
+		$[3] = t1;
+	} else {
+		t1 = $[3];
+	}
+	return t1;
+}
+function _temp(x) {
+	return x + 1;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		items: [1, 2],
+		flag: true
+	}]
+};

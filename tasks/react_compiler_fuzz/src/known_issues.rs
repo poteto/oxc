@@ -157,14 +157,6 @@ pub fn match_known_issue(
             Some("KNOWN-IR-experimental-forest-missing-scope-terminal")
         }
 
-        // `prune_unused_labels` flattens unused `ReactiveTerminal::Label` blocks
-        // without removing trailing `Break { target_kind: Implicit }` statements.
-        (_, OracleKind::IrVerification)
-            if sig.message == "35_prune_unused_labels:E1a_implicit (outer)" =>
-        {
-            Some("KNOWN-IR-prune-unused-labels-implicit-break")
-        }
-
         _ => None,
     }
 }
