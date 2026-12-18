@@ -1043,13 +1043,13 @@ void test("regression (#37995): Phi constant propagation preserves +0 and -0", a
   assert.match(result.value, /<div>-Infinity<\/div>/);
 });
 
-void test("known HEAD issue (Oxc unported #38546): labeled break from loop inside switch drops loop label", async () => {
+void test("regression (#38546): labeled break from loop inside switch preserves loop label", async () => {
   const { source, code } = getCompiled("known-issue-labeled-break-from-switch.tsx");
   const result = await runSprout(
     evaluatorCode(source, "known-issue-labeled-break-from-switch.tsx"),
     evaluatorCode(code, "known-issue-labeled-break-from-switch.tsx"),
   );
-  assertKnownHeadIssue("oxc-labeled-break-loop-from-switch", result, /<div>10,99,99,2,99<\/div>/);
+  assert.equal(result.kind, "success", JSON.stringify(result));
 });
 
 void test("known HEAD issue (Oxc unported #38549): shadowed Symbol silently drops memoized JSX", async () => {

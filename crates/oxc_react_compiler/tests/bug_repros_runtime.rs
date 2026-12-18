@@ -304,7 +304,6 @@ export function Component({ condition }: { condition: boolean }) {
 /// Upstream #38546: Labeled `break loop;` out of a loop from inside a
 /// `switch` (with or without reachable switch fallthrough) must keep its loop label.
 #[test]
-#[should_panic(expected = "labeled break from switch must retain enclosing loop label")]
 fn labeled_break_from_switch_preserves_loop_label() {
     let with_fallthrough = r#"
 export function Component({ nums }: { nums: number[] }) {
