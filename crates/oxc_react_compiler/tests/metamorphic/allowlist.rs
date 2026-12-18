@@ -2,7 +2,8 @@
 //!
 //! Every currently-known live `HEAD` bug surfaced by the metamorphic suite is
 //! listed explicitly as `(RelationId, fixture_rel_path)` with a short comment
-//! explaining the underlying compiler limitation.
+//! referencing the bug ID (`A7`, `A11`, `A12`, `A13`, `A14`, `B6`, `D7`, `D8`,
+//! and the 2 pre-existing `Invariant` snapshots narrowed by MR1a).
 //!
 //! The test fails in BOTH directions:
 //! - Any unlisted fixture that diverges fails the test (new regression).
@@ -704,7 +705,7 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
         "validate-no-set-state-in-render-uncalled-function-with-mutable-range-is-valid.js",
     ),
     // =========================================================================
-    // MR4: Filtered double-compilation idempotence (15 entries — 1 B6 + 1 D7 + 13 D8)
+    // MR4: Filtered double-compilation idempotence (14 entries — 1 D7 + 13 D8)
     // =========================================================================
     // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp` (0-slot file has no runtime import)
     (RelationId::Mr4DoubleCompile, "async-factory-bound-unused-parameter.js"),
@@ -720,8 +721,6 @@ pub const KNOWN_BUGS: &[(RelationId, &str)] = &[
     (RelationId::Mr4DoubleCompile, "constant-prop-colliding-identifier.js"),
     // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
     (RelationId::Mr4DoubleCompile, "default-param-with-reorderable-callback.js"),
-    // Pass 2 crashes with fatal `Invariant` (`Unexpected empty block with goto terminal`) on `for`-update sequence
-    (RelationId::Mr4DoubleCompile, "for-logical.js"),
     // Pass 2 injects `_c(...)` memoization into pass-1 outlined `_temp`
     (RelationId::Mr4DoubleCompile, "preserve-memo-validation/useCallback-infer-scope-global.ts"),
     // Pass 2 fails fatally with `Globals` on pass-1 outlined `_temp`

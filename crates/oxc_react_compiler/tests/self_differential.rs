@@ -641,20 +641,6 @@ fn diagnostic_categories(diags: &[OxcDiagnostic]) -> Vec<&str> {
 // ============================================================================
 
 const LANE_A_KNOWN_DIVERGENCES: &[KnownDivergence] = &[
-    // `validate_hooks_usage` accumulates two `Hooks` diagnostics in `env.errors`,
-    // then full lint continues into `build_reactive_function` and returns early on
-    // `Err(Invariant: Unexpected empty block with goto terminal)`, discarding the
-    // earlier `Hooks` diagnostics; the fast path returns before that pass and surfaces them.
-    KnownDivergence {
-        path: "rules-of-hooks/error.invalid-hook-for.js",
-        kind: "pragma_lint_diag_diff",
-        reason: "full lint aborts with Invariant in build_reactive_function and drops 2 Hooks errors",
-    },
-    KnownDivergence {
-        path: "rules-of-hooks/error.invalid-hook-for.js",
-        kind: "oxlint_lint_diag_diff",
-        reason: "full lint aborts with Invariant in build_reactive_function and drops 2 Hooks errors",
-    },
     // An earlier pass records a `Todo` diagnostic in `env.errors`, then full lint hits
     // `Err(Invariant: Expected a node for all identifiers)` in a reactive-scope pass and
     // discards the `Todo`, whereas the fast path returns early and reports it.

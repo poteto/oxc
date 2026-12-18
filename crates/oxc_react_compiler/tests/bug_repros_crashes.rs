@@ -156,9 +156,6 @@ fn optional_member_chain_enforces_max_length() {
 }
 
 #[test]
-#[should_panic(
-    expected = "for-update-sequence: unexpected Invariant diagnostic on for-update sequence conditional"
-)]
 fn for_update_sequence_conditional_no_empty_goto_invariant() {
     let source = r"
 function Component(props) {
