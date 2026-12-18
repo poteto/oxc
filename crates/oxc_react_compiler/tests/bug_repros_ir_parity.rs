@@ -230,7 +230,6 @@ function Component() {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "should allow deferred ref access in callback")]
 fn web_observer_globals() {
     let mut opts = PluginOptions {
         compilation_mode: CompilationMode::All,

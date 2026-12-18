@@ -677,6 +677,7 @@ const ALLOWLIST_PRUNE_LABELS_IMPLICIT_BREAK: &[&str] = &[
     "allow-ref-access-in-effect-indirect.js",
     "allow-ref-access-in-effect.js",
     "allow-ref-access-in-unused-callback-nested.js",
+    "allow-ref-access-in-web-observers.js",
     "allow-ref-lazy-initialization-logical-assignment.js",
     "allow-ref-lazy-initialization-with-logical.js",
     "allow-ref-type-cast-in-render.js",

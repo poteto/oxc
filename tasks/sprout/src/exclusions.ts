@@ -57,6 +57,10 @@ export const runtimeExclusions = new Map([
   ],
   ["allow-merge-refs-pattern.js", "Analysis-only fixture references undefined helpers: mergeRefs"],
   [
+    "allow-ref-access-in-web-observers.js",
+    "JSDOM does not provide IntersectionObserver, PerformanceObserver, ReportingObserver, or ResizeObserver",
+  ],
+  [
     "allow-passing-ref-to-render-helper-props-object.js",
     "Analysis-only fixture references undefined helpers: Foo",
   ],
