@@ -424,7 +424,6 @@ function Component(props) {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "expected deterministic blame on source-first variable")]
 fn deterministic_reassign_after_render_blame() {
     let mut blamed_messages = Vec::new();
     for pad in 0..8 {
