@@ -196,7 +196,6 @@ export function Component({ a = 1, b, ...rest }: any) {
 /// An unconsumed `LoadLocal` / `LoadContext` deferred in
 /// `temporaries` must still register its source binding in `scope.declarations`.
 #[test]
-#[should_panic(expected = "unconsumed load temporary must have zero newly unresolved references")]
 fn scope_decl_unconsumed_temp_load() {
     let src = r#"
 import { useEffect, useState } from "react";

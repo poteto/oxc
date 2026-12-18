@@ -220,17 +220,65 @@ fn find_temporaries_used_outside_declaring_scope(
 // collectTemporariesSidemap
 // =============================================================================
 
+/// Collect every `IdentifierId` that is actually consumed as an operand of an
+/// instruction, phi, or terminal (recursing into nested functions).
+///
+/// Unlike the TS implementation, `collect_temporaries_sidemap_impl` skips
+/// deferring unconsumed `LoadLocal` / `LoadContext` / `PropertyLoad` lvalues
+/// into `temporaries`; otherwise `handle_instruction` returns early assuming
+/// a downstream consumer will call `visit_operand`, so `visit_dependency` is
+/// never invoked and the source binding is omitted from `scope.declarations`.
+fn collect_consumed_identifiers(
+    func: &HirFunction,
+    env: &Environment,
+) -> IndexVec<IdentifierId, bool> {
+    let mut consumed = IndexVec::from_vec(vec![false; env.identifiers.len()]);
+    collect_consumed_identifiers_impl(func, env, &mut consumed);
+    consumed
+}
+
+fn collect_consumed_identifiers_impl(
+    func: &HirFunction,
+    env: &Environment,
+    consumed: &mut IndexVec<IdentifierId, bool>,
+) {
+    for block in func.body.blocks.values() {
+        for phi in &block.phis {
+            for operand in phi.operands.values() {
+                consumed[operand.identifier] = true;
+            }
+        }
+        for &instr_id in &block.instructions {
+            let instr = &func.instructions[instr_id.index()];
+            for op in visitors::each_instruction_operand(instr, env) {
+                consumed[op.identifier] = true;
+            }
+            if let InstructionValue::FunctionExpression { lowered_func, .. }
+            | InstructionValue::ObjectMethod { lowered_func, .. } = &instr.value
+            {
+                let inner_func = &env.functions[lowered_func.func];
+                collect_consumed_identifiers_impl(inner_func, env, consumed);
+            }
+        }
+        for op in visitors::each_terminal_operand(&block.terminal) {
+            consumed[op.identifier] = true;
+        }
+    }
+}
+
 /// Corresponds to TS `collectTemporariesSidemap`.
 fn collect_temporaries_sidemap<'a>(
     func: &HirFunction<'a>,
     env: &Environment<'a>,
     used_outside_declaring_scope: &FxHashSet<DeclarationId>,
 ) -> TemporariesMap<'a> {
+    let consumed = collect_consumed_identifiers(func, env);
     let mut temporaries = IndexVec::from_vec((0..env.identifiers.len()).map(|_| None).collect());
     collect_temporaries_sidemap_impl(
         func,
         env,
         used_outside_declaring_scope,
+        &consumed,
         &mut temporaries,
         None,
     );
@@ -267,6 +315,7 @@ fn collect_temporaries_sidemap_impl<'a>(
     func: &HirFunction<'a>,
     env: &Environment<'a>,
     used_outside_declaring_scope: &FxHashSet<DeclarationId>,
+    consumed: &IndexVec<IdentifierId, bool>,
     temporaries: &mut TemporariesMap<'a>,
     inner_fn_context: Option<EvaluationOrder>,
 ) {
@@ -277,6 +326,7 @@ fn collect_temporaries_sidemap_impl<'a>(
                 if let Some(outer_id) = inner_fn_context { outer_id } else { instr.id };
             let lvalue_decl_id = env.identifiers[instr.lvalue.identifier].declaration_id;
             let used_outside = used_outside_declaring_scope.contains(&lvalue_decl_id);
+            let is_consumed = consumed[instr.lvalue.identifier];
 
             match &instr.value {
                 InstructionValue::PropertyLoad {
@@ -285,7 +335,7 @@ fn collect_temporaries_sidemap_impl<'a>(
                     computed,
                     property_span,
                     span,
-                } if !used_outside => {
+                } if !used_outside && is_consumed => {
                     if inner_fn_context.is_none() || temporaries[object.identifier].is_some() {
                         let prop = get_property(
                             object,
@@ -305,7 +355,8 @@ fn collect_temporaries_sidemap_impl<'a>(
                 InstructionValue::LoadLocal { place, span, .. }
                     if env.identifiers[instr.lvalue.identifier].name.is_none()
                         && env.identifiers[place.identifier].name.is_some()
-                        && !used_outside =>
+                        && !used_outside
+                        && is_consumed =>
                 {
                     if inner_fn_context.is_none()
                         || func.context.iter().any(|ctx| ctx.identifier == place.identifier)
@@ -318,11 +369,16 @@ fn collect_temporaries_sidemap_impl<'a>(
                         });
                     }
                 }
-                value @ InstructionValue::LoadContext { place, span, .. }
-                    if is_load_context_mutable(value, instr_eval_order, env)
-                        && env.identifiers[instr.lvalue.identifier].name.is_none()
-                        && env.identifiers[place.identifier].name.is_some()
-                        && !used_outside =>
+                value @ InstructionValue::LoadContext {
+                    place,
+                    is_compound_assignment_result,
+                    span,
+                    ..
+                } if is_load_context_mutable(value, instr_eval_order, env)
+                    && env.identifiers[instr.lvalue.identifier].name.is_none()
+                    && env.identifiers[place.identifier].name.is_some()
+                    && !used_outside
+                    && (is_consumed || *is_compound_assignment_result) =>
                 {
                     if inner_fn_context.is_none()
                         || func.context.iter().any(|ctx| ctx.identifier == place.identifier)
@@ -343,6 +399,7 @@ fn collect_temporaries_sidemap_impl<'a>(
                         inner_func,
                         env,
                         used_outside_declaring_scope,
+                        consumed,
                         temporaries,
                         Some(ctx),
                     );
