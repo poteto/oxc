@@ -338,6 +338,12 @@ pub struct Environment<'a> {
     local_uid_generated: IdentHashSet<'a>,
     local_uid_counters: FxHashMap<String, u32>,
     fallback_uid_known_names: Option<IdentHashSet<'a>>,
+
+    // Aggregated HIR feature bitflags across the top-level and all nested functions.
+    pub all_fn_features: HirFeatures,
+    pub nested_fn_features: HirFeatures,
+    // Set during `analyse_functions` if any nested function has a direct Mutate / MutateTransitive effect.
+    pub has_mutable_nested_fn: bool,
 }
 
 /// High-water cap for retaining a per-worker scratch arena across functions.
@@ -519,6 +525,9 @@ impl<'a> Environment<'a> {
             local_uid_generated: IdentHashSet::default(),
             local_uid_counters: FxHashMap::default(),
             fallback_uid_known_names: None,
+            all_fn_features: HirFeatures::EMPTY,
+            nested_fn_features: HirFeatures::EMPTY,
+            has_mutable_nested_fn: false,
         }
     }
 
