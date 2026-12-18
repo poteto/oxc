@@ -711,6 +711,10 @@ export const runtimeExclusions = new Map([
     "Analysis-only fixture references undefined helpers: createURI",
   ],
   ["sequence-expression.js", "Unconditional while loop has no exit"],
+  [
+    "sloppy-let-parameter.js",
+    "Exercises sloppy-mode `let` parameter names rejected by Sprout's strict-mode Babel evaluator",
+  ],
   ["ssa-reassign-in-rval.js", "Analysis-only fixture references undefined helpers: foo, bar"],
   ["ssr/optimize-ssr.js", "Analysis-only fixture references undefined helpers: log"],
   [

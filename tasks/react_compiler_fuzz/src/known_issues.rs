@@ -77,15 +77,6 @@ pub fn match_known_issue(
             Some("KNOWN-compiled-fn-dropped-generic-type-params")
         }
 
-        // Bug 8: sloppy-mode destructured/rest parameter named `let` lowered into
-        // illegal `const { let } = t0` / `const let = t0`.
-        // (`build_hir.rs:773-797`)
-        (_, OracleKind::SemanticError)
-            if sig.message.contains("`let` cannot be declared as a variable name") =>
-        {
-            Some("KNOWN-BUG-8-sloppy-mode-let-param")
-        }
-
         // === Known HEAD IR invariant violations (cataloged in `tests/snapshot.rs`    ===
         // === plus two additional HEAD bugs surfaced by PBT / experimental sweeps)    ===
         //

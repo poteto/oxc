@@ -292,7 +292,6 @@ function Component() {
 // Sloppy-mode script/CJS `const f = ({ let }) => let;`
 // =============================================================================
 #[test]
-#[should_panic(expected = "`let` cannot be declared as a variable name")]
 fn sloppy_cjs_let_param_produces_valid_js() {
     let source = r"
 const third = ({ let }) => let;
