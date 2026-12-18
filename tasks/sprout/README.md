@@ -7,7 +7,19 @@ workspace dependencies:
 just sprout
 just sprout --filter sprout/
 pnpm --dir tasks/sprout test-harness
+pnpm --dir tasks/sprout test-perturb
+pnpm --dir tasks/sprout test-strict
+pnpm --dir tasks/sprout test-oxc
+pnpm --dir tasks/sprout test-both
+pnpm --dir tasks/sprout test-cache
 ```
+
+Additional runner flags can be combined:
+
+- `--perturb`: Synthesizes a deterministic 4-render `[p0, p0, perturb(p0), p0]` sequence across single-render fixtures to exercise mount, cache hit, invalidation, and revisit in isolated worker lanes.
+- `--strict-mode`: Wraps both original and compiled lanes in `React.StrictMode` to exercise double-invocation checks.
+- `--check-cache`: Enables opt-in Proxy instrumentation on `c(size)` in `src/compiler-runtime.ts` to record per-render cache reads/writes and report unchanged-render hit rates.
+- `--lowerer <babel|oxc|both>` (with optional `--jsx-runtime <automatic|classic>`): Lowers TypeScript and JSX through Babel 8, Oxc's workspace `oxc_transformer` (`oxc_transform_napi`), or both in isolated worker pairs with cross-lowerer comparison.
 
 The Rust bridge compiles the fixture sources using the same pragma parser and
 type providers as the compiler snapshot suite. JavaScript workers lower the

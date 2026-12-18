@@ -5,10 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-import { act, cleanup, render } from "@testing-library/react";
+import "./dom-setup.ts";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { install, type Clock } from "@sinonjs/fake-timers";
 import { createRequire } from "node:module";
-import { JSDOM } from "jsdom";
 import React from "react";
 import util from "util";
 import { z } from "zod/v4";
@@ -18,6 +18,14 @@ import * as sharedRuntime from "./shared-runtime.ts";
 import * as featureFlag from "./ReactForgetFeatureFlag.ts";
 import useEffectWrapper from "./useEffectWrapper.ts";
 import * as compilerRuntime from "./compiler-runtime.ts";
+import type { CacheInstrumentationReport } from "./compiler-runtime.ts";
+import {
+  oracleRegistry,
+  type ActionSnapshot,
+  type OracleAction,
+  type OracleStepSnapshot,
+} from "./oracle.ts";
+import { buildPerturbationSequence, shallowEqualParams } from "./perturb.ts";
 
 const nodeRequire = createRequire(import.meta.url);
 // Keep the fixture module names used by upstream, without installing fake packages.
@@ -30,22 +38,13 @@ const require = (name: string): unknown => {
     case "useEffectWrapper":
       return { __esModule: true, default: useEffectWrapper };
     case "react-compiler-runtime":
+    case "react/compiler-runtime":
       return compilerRuntime;
     default:
       return nodeRequire(name);
   }
 };
 
-/**
- * Set up the global environment for JSDOM tests.
- * This is a hack to let us share code and setup between the test
- * and runner environments. As an alternative, we could evaluate all setup
- * in the jsdom test environment (which provides more isolation), but that
- * may be slower.
- */
-const { window: testWindow } = new JSDOM(undefined);
-(globalThis as any).document = testWindow.document;
-(globalThis as any).window = testWindow.window;
 (globalThis as any).React = React;
 (globalThis as any).render = render;
 initFbt();
@@ -53,10 +52,27 @@ initFbt();
 (globalThis as any).placeholderFn = function (..._args: Array<any>) {
   throw new Error("Fixture not implemented!");
 };
+
+export interface EvalOptions {
+  /** Synthesize a 4-render `[p0, p0, perturb(p0), p0]` trace for single-render fixtures. */
+  perturb?: boolean;
+  /** Wrap the rendered root in `React.StrictMode` to exercise double-invocation checks. */
+  strictMode?: boolean;
+  /** Enable Proxy-instrumented `c(size)` cache write counting. */
+  instrumentCache?: boolean;
+  /** Record per-render `<Probe>` values with carry-forward across memoized renders. */
+  collectProbes?: boolean;
+  /** Optional per-render interactive actions (click, change, invoke registered callbacks). */
+  interactions?: Array<Array<OracleAction>>;
+}
+
 export type EvaluatorResult = {
   kind: "ok" | "exception" | "UnexpectedError";
   value: string;
   logs: Array<string>;
+  steps?: Array<OracleStepSnapshot>;
+  cacheMetrics?: CacheInstrumentationReport;
+  renderParamsUnchanged?: Array<boolean>;
 };
 
 /**
@@ -169,6 +185,39 @@ function WrapperTestComponent(props: { fn: any; params: Array<any> }) {
   }
 }
 
+function wrapElement(element: React.ReactElement, strictMode: boolean): React.ReactElement {
+  return strictMode ? React.createElement(React.StrictMode, null, element) : element;
+}
+
+function findActionTarget(
+  container: HTMLElement,
+  target: { testId?: string; selector?: string; text?: string },
+): Element {
+  if (target.testId !== undefined) {
+    const el = container.querySelector(`[data-testid="${target.testId}"]`);
+    if (el === null) {
+      throw new EvaluatorError(`No element found with data-testid="${target.testId}"`);
+    }
+    return el;
+  }
+  if (target.selector !== undefined) {
+    const el = container.querySelector(target.selector);
+    if (el === null) {
+      throw new EvaluatorError(`No element found matching selector "${target.selector}"`);
+    }
+    return el;
+  }
+  if (target.text !== undefined) {
+    for (const el of Array.from(container.querySelectorAll("*"))) {
+      if (el.textContent?.trim() === target.text) {
+        return el;
+      }
+    }
+    throw new EvaluatorError(`No element found with text "${target.text}"`);
+  }
+  throw new EvaluatorError("DOM interaction action requires testId, selector, or text");
+}
+
 async function settle(action: () => void, clock: Clock): Promise<void> {
   await act(async () => {
     action();
@@ -192,46 +241,122 @@ async function settle(action: () => void, clock: Clock): Promise<void> {
   }
 }
 
-async function renderComponentSequentiallyForEachProps(
-  fn: any,
-  sequentialRenders: Array<any>,
+async function runStepActions(
+  container: HTMLElement,
+  actions: ReadonlyArray<OracleAction>,
   clock: Clock,
-): Promise<string> {
-  if (sequentialRenders.length === 0) {
+  collectProbes: boolean,
+): Promise<Array<ActionSnapshot>> {
+  const snapshots: Array<ActionSnapshot> = [];
+  for (const action of actions) {
+    let kind: "return" | "exception" = "return";
+    let value: unknown = undefined;
+    if (collectProbes) oracleRegistry.beginStep();
+    // oxlint-disable-next-line no-await-in-loop -- Actions execute sequentially against committed DOM/state.
+    await settle(() => {
+      try {
+        if (action.type === "click") {
+          const el = findActionTarget(container, action);
+          value = fireEvent.click(el);
+        } else if (action.type === "change") {
+          const el = findActionTarget(container, action);
+          value = fireEvent.change(el, { target: { value: action.value } });
+        } else {
+          const callback = oracleRegistry.getCallback(action.callbackId);
+          if (callback === undefined) {
+            throw new EvaluatorError(`No registered callback with id "${action.callbackId}"`);
+          }
+          value = callback(...(action.args ?? []));
+        }
+      } catch (error) {
+        if (error instanceof EvaluatorError) throw error;
+        kind = "exception";
+        value = exceptionValue(error);
+      }
+    }, clock);
+    snapshots.push({
+      action,
+      kind,
+      value,
+      htmlAfter: container.innerHTML,
+      probesAfter: collectProbes ? oracleRegistry.snapshotProbes(false) : {},
+    });
+  }
+  return snapshots;
+}
+
+async function renderComponentSequentiallyForParamTuples(
+  fn: any,
+  paramTuples: Array<Array<any>>,
+  clock: Clock,
+  options: EvalOptions,
+): Promise<{
+  html: string;
+  steps?: Array<OracleStepSnapshot>;
+  renderParamsUnchanged: Array<boolean>;
+}> {
+  if (paramTuples.length === 0) {
     throw new Error("Expected at least one set of props when using `sequentialRenders`");
   }
-  const initialProps = sequentialRenders[0]!;
-  const results = [];
-  let rendered!: ReturnType<typeof render>;
-  await settle(() => {
-    rendered = render(
-      React.createElement(WrapperTestComponentWithErrorBoundary, {
-        fn,
-        params: [initialProps],
-      }),
-    );
-  }, clock);
-  results.push(rendered.container.innerHTML);
+  const strictMode = options.strictMode ?? false;
+  const collectSteps = Boolean(options.collectProbes || options.interactions);
+  const collectProbes = Boolean(options.collectProbes);
+  const instrumentCache = Boolean(options.instrumentCache);
 
-  for (let i = 1; i < sequentialRenders.length; i++) {
+  const results: Array<string> = [];
+  const steps: Array<OracleStepSnapshot> = [];
+  const renderParamsUnchanged: Array<boolean> = [];
+  let rendered!: ReturnType<typeof render>;
+
+  for (let i = 0; i < paramTuples.length; i++) {
+    const params = paramTuples[i]!;
+    renderParamsUnchanged.push(i > 0 && shallowEqualParams(paramTuples[i - 1]!, params));
+    if (collectProbes) oracleRegistry.beginStep();
+    if (instrumentCache) compilerRuntime.beginCacheRender();
+    const element = wrapElement(
+      React.createElement(WrapperTestComponentWithErrorBoundary, { fn, params }),
+      strictMode,
+    );
     // oxlint-disable-next-line no-await-in-loop -- Observe each committed render before changing props.
     await settle(() => {
-      rendered.rerender(
-        React.createElement(WrapperTestComponentWithErrorBoundary, {
-          fn,
-          params: [sequentialRenders[i]],
-        }),
-      );
+      if (i === 0) {
+        rendered = render(element);
+      } else {
+        rendered.rerender(element);
+      }
     }, clock);
-    results.push(rendered.container.innerHTML);
+    if (instrumentCache) compilerRuntime.endCacheRender();
+
+    const html = rendered.container.innerHTML;
+    results.push(html);
+    const probes = collectProbes ? oracleRegistry.snapshotProbes(true) : {};
+    const stepActions = options.interactions?.[i];
+    const actionSnapshots =
+      stepActions !== undefined && stepActions.length > 0
+        ? // oxlint-disable-next-line no-await-in-loop -- Interactions execute immediately after their render commits.
+          await runStepActions(rendered.container, stepActions, clock, collectProbes)
+        : [];
+    if (collectSteps) {
+      steps.push({
+        renderIndex: i,
+        html,
+        probes,
+        actions: actionSnapshots,
+      });
+    }
   }
-  return results.join("\n");
+  return {
+    html: results.join("\n"),
+    steps: collectSteps ? steps : undefined,
+    renderParamsUnchanged,
+  };
 }
 
 type FixtureEvaluatorResult = Omit<EvaluatorResult, "logs">;
 (globalThis as any).evaluateFixtureExport = async function (
   exports: unknown,
   clock: Clock,
+  options: EvalOptions = {},
 ): Promise<FixtureEvaluatorResult> {
   const parsedExportResult = ExportSchema.safeParse(exports);
   if (!parsedExportResult.success) {
@@ -245,32 +370,71 @@ type FixtureEvaluatorResult = Omit<EvaluatorResult, "logs">;
     };
   }
   const entrypoint = parsedExportResult.data.FIXTURE_ENTRYPOINT;
-  if (entrypoint.sequentialRenders !== null) {
-    const result = await renderComponentSequentiallyForEachProps(
-      entrypoint.fn,
-      entrypoint.sequentialRenders,
-      clock,
-    );
+  const strictMode = options.strictMode ?? false;
+  const collectSteps = Boolean(options.collectProbes || options.interactions);
+  const collectProbes = Boolean(options.collectProbes);
+  const instrumentCache = Boolean(options.instrumentCache);
 
+  if (entrypoint.sequentialRenders !== null) {
+    const paramTuples = entrypoint.sequentialRenders.map((props) => [props]);
+    const result = await renderComponentSequentiallyForParamTuples(
+      entrypoint.fn,
+      paramTuples,
+      clock,
+      options,
+    );
     return {
       kind: "ok",
-      value: result ?? "null",
+      value: result.html ?? "null",
+      steps: result.steps,
+      renderParamsUnchanged: result.renderParamsUnchanged,
+    };
+  } else if (options.perturb) {
+    const paramTuples = buildPerturbationSequence(entrypoint.params);
+    const result = await renderComponentSequentiallyForParamTuples(
+      entrypoint.fn,
+      paramTuples,
+      clock,
+      options,
+    );
+    return {
+      kind: "ok",
+      value: result.html ?? "null",
+      steps: result.steps,
+      renderParamsUnchanged: result.renderParamsUnchanged,
     };
   } else {
+    if (collectProbes) oracleRegistry.beginStep();
+    if (instrumentCache) compilerRuntime.beginCacheRender();
     let rendered!: ReturnType<typeof render>;
     await settle(() => {
-      rendered = render(React.createElement(WrapperTestComponent, entrypoint));
+      rendered = render(
+        wrapElement(React.createElement(WrapperTestComponent, entrypoint), strictMode),
+      );
     }, clock);
+    if (instrumentCache) compilerRuntime.endCacheRender();
 
+    const html = rendered.container.innerHTML;
+    const probes = collectProbes ? oracleRegistry.snapshotProbes(true) : {};
+    const stepActions = options.interactions?.[0];
+    const actionSnapshots =
+      stepActions !== undefined && stepActions.length > 0
+        ? await runStepActions(rendered.container, stepActions, clock, collectProbes)
+        : [];
     return {
       kind: "ok",
-      value: rendered.container.innerHTML,
+      value: html,
+      steps: collectSteps
+        ? [{ renderIndex: 0, html, probes, actions: actionSnapshots }]
+        : undefined,
+      renderParamsUnchanged: [false],
     };
   }
 };
 
-export async function doEval(source: string): Promise<EvaluatorResult> {
+export async function doEval(source: string, options?: EvalOptions): Promise<EvaluatorResult> {
   "use strict";
+  const evalOptions = options ?? {};
 
   const clock = install({
     now: 0,
@@ -325,6 +489,16 @@ export async function doEval(source: string): Promise<EvaluatorResult> {
     table: mockedLog,
     trace: () => {},
   };
+
+  if (evalOptions.collectProbes || evalOptions.interactions) {
+    oracleRegistry.beginCollection();
+  } else {
+    oracleRegistry.reset();
+  }
+  if (evalOptions.instrumentCache) {
+    compilerRuntime.beginCacheInstrumentation();
+  }
+
   try {
     let result: FixtureEvaluatorResult;
     try {
@@ -335,6 +509,7 @@ export async function doEval(source: string): Promise<EvaluatorResult> {
         "exceptionValue",
         "EvaluatorError",
         "clock",
+        "evalOptions",
         `
     "use strict";
     return (async () => {
@@ -357,7 +532,7 @@ export async function doEval(source: string): Promise<EvaluatorResult> {
             value: "Fixture not implemented",
           };
         }
-        return await evaluateFixtureExport(exports, clock);
+        return await evaluateFixtureExport(exports, clock, evalOptions);
       } catch (e) {
         if (!reachedInvoke || e instanceof EvaluatorError) {
           return {
@@ -372,7 +547,7 @@ export async function doEval(source: string): Promise<EvaluatorResult> {
         }
       }
     })()`,
-      )(require, exceptionValue, EvaluatorError, clock);
+      )(require, exceptionValue, EvaluatorError, clock, evalOptions);
     } catch (e) {
       // Syntax and module-initialization failures belong to the harness rather
       // than the observable exceptions thrown by a fixture's entrypoint.
@@ -397,8 +572,15 @@ export async function doEval(source: string): Promise<EvaluatorResult> {
         value: "Unhandled fixture rejection: " + asynchronousErrors.map(String).join("\n"),
       };
     }
-    return { ...result, logs };
+    const cacheMetrics = evalOptions.instrumentCache
+      ? (compilerRuntime.endCacheInstrumentation() ?? undefined)
+      : undefined;
+    return { ...result, logs, cacheMetrics };
   } finally {
+    if (compilerRuntime.isCacheInstrumentationActive()) {
+      compilerRuntime.endCacheInstrumentation();
+    }
+    oracleRegistry.reset();
     try {
       clock.uninstall();
     } finally {

@@ -432,4 +432,6 @@ export const PanResponder = {
   },
 };
 
+export { CallbackProbe, Probe, registerCallback } from "./oracle.ts";
+
 export default typedLog;

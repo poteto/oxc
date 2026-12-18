@@ -4,7 +4,12 @@
   "type": "module",
   "scripts": {
     "test": "node src/runner.ts",
-    "test-harness": "node --test test/*.test.ts"
+    "test-harness": "node --test test/*.test.ts",
+    "test-perturb": "node src/runner.ts --perturb",
+    "test-strict": "node src/runner.ts --strict-mode",
+    "test-oxc": "node src/runner.ts --lowerer oxc",
+    "test-both": "node src/runner.ts --lowerer both",
+    "test-cache": "node src/runner.ts --check-cache"
   },
   "devDependencies": {
     "@babel/core": "^8.1.5",

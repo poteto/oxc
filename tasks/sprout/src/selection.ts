@@ -2,20 +2,48 @@ import { basename } from "node:path";
 import { parse } from "@babel/parser";
 import type { types } from "@babel/core";
 
-import { runtimeExclusions } from "./exclusions.ts";
+import {
+  oxcLowererExclusions,
+  perturbationExclusions,
+  runtimeExclusions,
+  strictModeExclusions,
+} from "./exclusions.ts";
+import type { Lowerer } from "./transform.ts";
 
-export function exclusion(path: string, source: string): string | null {
+export interface SelectionOptions {
+  perturb?: boolean;
+  strictMode?: boolean;
+  lowerers?: ReadonlyArray<Lowerer>;
+}
+
+export function exclusion(
+  path: string,
+  source: string,
+  options: SelectionOptions = {},
+): string | null {
   if (/^(error\.|todo\.error)/.test(basename(path))) return "Expected compiler diagnostics";
   const header = source.split("\n", 1)[0]!;
   if (header.includes('@outputMode:"lint"')) return "Lint-only fixture";
   if (header.includes("@flow")) return "Flow is unsupported by the Oxc parser";
   const reason = runtimeExclusions.get(path);
   if (reason !== undefined) return reason;
+  if (options.perturb) {
+    const perturbReason = perturbationExclusions.get(path);
+    if (perturbReason !== undefined) return perturbReason;
+  }
+  if (options.strictMode) {
+    const strictReason = strictModeExclusions.get(path);
+    if (strictReason !== undefined) return strictReason;
+  }
+  if (options.lowerers?.includes("oxc")) {
+    const oxcReason = oxcLowererExclusions.get(path);
+    if (oxcReason !== undefined) return oxcReason;
+  }
   const ast = parse(source, {
     sourceType: header.includes("@script") ? "script" : "module",
     plugins: ["typescript", "jsx"],
   });
-  function check(value: types.Node | null | undefined): null {
+  function check(value: types.Node | null | undefined): string | null {
     if (
       value?.type === "ObjectExpression"
       && value.properties.some(
@@ -28,6 +56,18 @@ export function exclusion(path: string, source: string): string | null {
       throw new Error(
         `${path}: replace the TodoAdd FIXTURE_ENTRYPOINT placeholder with real inputs`,
       );
+    }
+    if (
+      options.perturb
+      && value?.type === "ObjectExpression"
+      && value.properties.some(
+        (property) =>
+          property.type === "ObjectProperty"
+          && property.key.type === "Identifier"
+          && property.key.name === "sequentialRenders",
+      )
+    ) {
+      return "Already defines sequentialRenders";
     }
     return null;
   }

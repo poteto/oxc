@@ -7,8 +7,10 @@
 
 /* oxlint-disable no-console, react-hooks/exhaustive-deps, react/immutability -- Upstream compiler runtime intentionally owns mutable cache and instrumentation state. */
 
+import { createRequire } from "node:module";
 import * as React from "react";
 
+const nodeRequire = createRequire(import.meta.url);
 const { useRef, useEffect, isValidElement } = React;
 // React's compiler helpers intentionally use its private dispatcher interface.
 const ReactRuntime = React as any;
@@ -20,12 +22,27 @@ type MemoCache = Array<number | typeof $empty>;
 
 const $empty = Symbol.for("react.memo_cache_sentinel");
 
-// Re-export React.c if present, otherwise fallback to the userspace polyfill for versions of React
-// < 19.
-export const c =
-  typeof ReactRuntime.__COMPILER_RUNTIME?.c === "function"
+function loadReactCompilerRuntimeC(): ((size: number) => Array<unknown>) | null {
+  try {
+    const runtime = nodeRequire("react/compiler-runtime") as {
+      c?: (size: number) => Array<unknown>;
+    };
+    if (typeof runtime?.c === "function") {
+      return runtime.c;
+    }
+  } catch {
+    // Fall back to React.__COMPILER_RUNTIME or the userspace polyfill below.
+  }
+  return null;
+}
+
+// Prefer React 19's native react/compiler-runtime `c` (useMemoCache) when present,
+// otherwise fallback to React.__COMPILER_RUNTIME.c or the userspace polyfill for React < 19.
+const baseC: (size: number) => Array<unknown> =
+  loadReactCompilerRuntimeC()
+  ?? (typeof ReactRuntime.__COMPILER_RUNTIME?.c === "function"
     ? ReactRuntime.__COMPILER_RUNTIME.c
-    : function c(size: number) {
+    : function fallbackC(size: number) {
         return React.useMemo<Array<unknown>>(() => {
           const $ = Array.from({ length: size });
           for (let ii = 0; ii < size; ii++) {
@@ -36,7 +53,170 @@ export const c =
           Object.defineProperty($, $empty, { value: true });
           return $;
         }, []);
-      };
+      });
+
+export interface CacheRenderMetrics {
+  cacheCalls: number;
+  slotsAllocated: number;
+  reads: number;
+  writes: number;
+  uniqueSlotsWritten: number;
+}
+
+export interface CacheInstrumentationReport {
+  renders: Array<CacheRenderMetrics>;
+  totalReads: number;
+  totalWrites: number;
+  totalCacheCalls: number;
+}
+
+interface ActiveRenderState {
+  cacheCalls: number;
+  slotsAllocated: number;
+  reads: number;
+  writes: number;
+  writtenSlots: Set<string>;
+}
+
+interface ActiveInstrumentationSession {
+  renders: Array<CacheRenderMetrics>;
+  currentRender: ActiveRenderState | null;
+  totalReads: number;
+  totalWrites: number;
+  totalCacheCalls: number;
+  cacheIds: WeakMap<Array<unknown>, number>;
+  nextCacheId: number;
+  proxies: WeakMap<Array<unknown>, Array<unknown>>;
+}
+
+let activeInstrumentation: ActiveInstrumentationSession | null = null;
+
+function createRenderState(): ActiveRenderState {
+  return {
+    cacheCalls: 0,
+    slotsAllocated: 0,
+    reads: 0,
+    writes: 0,
+    writtenSlots: new Set(),
+  };
+}
+
+function isArrayIndexProperty(prop: string | symbol): prop is string {
+  if (typeof prop !== "string" || prop.length === 0) return false;
+  const idx = Number(prop);
+  return Number.isInteger(idx) && idx >= 0 && String(idx) === prop;
+}
+
+export function isCacheInstrumentationActive(): boolean {
+  return activeInstrumentation !== null;
+}
+
+export function beginCacheInstrumentation(): void {
+  activeInstrumentation = {
+    renders: [],
+    currentRender: null,
+    totalReads: 0,
+    totalWrites: 0,
+    totalCacheCalls: 0,
+    cacheIds: new WeakMap(),
+    nextCacheId: 0,
+    proxies: new WeakMap(),
+  };
+}
+
+export function beginCacheRender(): void {
+  if (activeInstrumentation === null) return;
+  activeInstrumentation.currentRender = createRenderState();
+}
+
+export function endCacheRender(): CacheRenderMetrics | null {
+  if (activeInstrumentation === null) return null;
+  const state = activeInstrumentation.currentRender ?? createRenderState();
+  activeInstrumentation.currentRender = null;
+  const metrics: CacheRenderMetrics = {
+    cacheCalls: state.cacheCalls,
+    slotsAllocated: state.slotsAllocated,
+    reads: state.reads,
+    writes: state.writes,
+    uniqueSlotsWritten: state.writtenSlots.size,
+  };
+  activeInstrumentation.renders.push(metrics);
+  return metrics;
+}
+
+export function endCacheInstrumentation(): CacheInstrumentationReport | null {
+  const session = activeInstrumentation;
+  activeInstrumentation = null;
+  if (session === null) return null;
+  if (session.currentRender !== null) {
+    session.renders.push({
+      cacheCalls: session.currentRender.cacheCalls,
+      slotsAllocated: session.currentRender.slotsAllocated,
+      reads: session.currentRender.reads,
+      writes: session.currentRender.writes,
+      uniqueSlotsWritten: session.currentRender.writtenSlots.size,
+    });
+  }
+  return {
+    renders: session.renders,
+    totalReads: session.totalReads,
+    totalWrites: session.totalWrites,
+    totalCacheCalls: session.totalCacheCalls,
+  };
+}
+
+function getOrCreateCacheProxy(
+  session: ActiveInstrumentationSession,
+  raw: Array<unknown>,
+): Array<unknown> {
+  let proxy = session.proxies.get(raw);
+  if (proxy !== undefined) return proxy;
+  let cacheId = session.cacheIds.get(raw);
+  if (cacheId === undefined) {
+    cacheId = session.nextCacheId++;
+    session.cacheIds.set(raw, cacheId);
+  }
+  const id = cacheId;
+  proxy = new Proxy(raw, {
+    get(target, prop, receiver) {
+      const currentSession = activeInstrumentation;
+      if (currentSession !== null && isArrayIndexProperty(prop)) {
+        currentSession.totalReads++;
+        if (currentSession.currentRender !== null) {
+          currentSession.currentRender.reads++;
+        }
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+    set(target, prop, value, receiver) {
+      const currentSession = activeInstrumentation;
+      if (currentSession !== null && isArrayIndexProperty(prop)) {
+        currentSession.totalWrites++;
+        if (currentSession.currentRender !== null) {
+          currentSession.currentRender.writes++;
+          currentSession.currentRender.writtenSlots.add(`${id}:${prop}`);
+        }
+      }
+      return Reflect.set(target, prop, value, receiver);
+    },
+  });
+  session.proxies.set(raw, proxy);
+  return proxy;
+}
+
+export function c(size: number): Array<unknown> {
+  const raw = baseC(size);
+  const session = activeInstrumentation;
+  if (session === null) {
+    return raw;
+  }
+  session.totalCacheCalls++;
+  if (session.currentRender !== null) {
+    session.currentRender.cacheCalls++;
+    session.currentRender.slotsAllocated += size;
+  }
+  return getOrCreateCacheProxy(session, raw);
+}
 
 const LazyGuardDispatcher: Record<string, (...args: Array<any>) => any> = {};
 [

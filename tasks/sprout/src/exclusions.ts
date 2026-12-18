@@ -890,3 +890,93 @@ export const runtimeExclusions = new Map([
     "References an undefined render callback for nonempty comment edges",
   ],
 ]);
+
+/**
+ * Single-render fixtures excluded from `--perturb` multi-render synthesis with concrete reasons.
+ */
+export const perturbationExclusions = new Map<string, string>([
+  [
+    "array-pattern-spread-creates-array.js",
+    "Uncompiled useMemo without deps fails ValidateMemoization on repeat render while compiled memoizes",
+  ],
+  [
+    "codegen-inline-iife.ts",
+    "Render-phase print() calls are intentionally memoized across repeat renders",
+  ],
+  [
+    "compound-assignment-context-result.js",
+    "Render-phase console.log inside loop is intentionally memoized on unchanged repeat render",
+  ],
+  [
+    "computed-call-evaluation-order.js",
+    "Render-phase console.log calls with no props are intentionally memoized across repeat renders",
+  ],
+  [
+    "context-variable-reassigned-outside-of-lambda.js",
+    "Render-phase callback console.log via Stringify is intentionally memoized across repeat renders",
+  ],
+  [
+    "hoisted-function-declaration.js",
+    "Render-phase console.log via prop callback is intentionally memoized on unchanged repeat render",
+  ],
+  [
+    "property-call-evaluation-order.js",
+    "Render-phase console.log calls with no props are intentionally memoized across repeat renders",
+  ],
+  [
+    "update-global-in-callback.tsx",
+    "Module-level renderCount mutation via Stringify is intentionally memoized across repeat renders",
+  ],
+]);
+
+/**
+ * Fixtures excluded from `--strict-mode` double-invocation checks with concrete reasons.
+ */
+export const strictModeExclusions = new Map<string, string>([
+  [
+    "block-scoping-switch-variable-scoping.js",
+    "Render-phase console.log inside unmemoized useMemo runs twice in StrictMode uncompiled vs once compiled",
+  ],
+  [
+    "codegen-inline-iife.ts",
+    "Render-phase print() calls run twice in StrictMode uncompiled vs once compiled",
+  ],
+  [
+    "compound-assignment-context-result.js",
+    "Render-phase console.log inside loop runs twice in StrictMode uncompiled vs once compiled",
+  ],
+  [
+    "computed-call-evaluation-order.js",
+    "Render-phase console.log calls run twice in StrictMode uncompiled vs once compiled",
+  ],
+  [
+    "hoisted-function-declaration.js",
+    "Render-phase console.log via prop callback runs twice in StrictMode uncompiled vs once compiled",
+  ],
+  [
+    "memoize-primitive-function-calls.js",
+    "Render-phase console.log inside useMemo runs twice per change in StrictMode uncompiled vs once compiled",
+  ],
+  [
+    "new-mutability/todo-control-flow-sensitive-mutation.tsx",
+    "Mutates a useMemo-returned array during render, duplicating elements under uncompiled StrictMode double-render",
+  ],
+  [
+    "new-mutability/transitivity-add-captured-array-to-itself.tsx",
+    "Mutates a useMemo-returned array during render, duplicating elements under uncompiled StrictMode double-render",
+  ],
+  [
+    "property-call-evaluation-order.js",
+    "Render-phase console.log calls run twice in StrictMode uncompiled vs once compiled",
+  ],
+]);
+
+/**
+ * Fixtures excluded from `--lowerer oxc` with concrete reasons.
+ */
+export const oxcLowererExclusions = new Map<string, string>([
+  [
+    "ts-export-assignment.ts",
+    "Mixes TypeScript `export =` assignment with named `export const FIXTURE_ENTRYPOINT` (TS2309)",
+  ],
+]);

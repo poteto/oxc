@@ -5,21 +5,30 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-import { doEval } from "./evaluator.ts";
-import { compareResults, type SproutResult } from "./results.ts";
+import { doEval, type EvalOptions, type EvaluatorResult } from "./evaluator.ts";
+import { compareResults, type CompareOptions, type SproutResult } from "./results.ts";
 
 export { type SproutResult } from "./results.ts";
 
-export async function runSprout(originalCode: string, compiledCode: string): Promise<SproutResult> {
-  let compiled;
+export interface RunSproutOptions extends EvalOptions, CompareOptions {}
+
+export async function runSprout(
+  originalCode: string,
+  compiledCode: string,
+  options: RunSproutOptions = {},
+): Promise<SproutResult> {
+  const { assertNoOverInvalidation, ...evalOptions } = options;
+  let compiled: EvaluatorResult;
   try {
     (globalThis as any).__SNAP_EVALUATOR_MODE = "forget";
-    compiled = await doEval(compiledCode);
+    compiled = await doEval(compiledCode, evalOptions);
   } finally {
     (globalThis as any).__SNAP_EVALUATOR_MODE = undefined;
   }
+  // Proxy cache instrumentation only applies to compiled `_c(size)` code.
+  const originalEvalOptions: EvalOptions = { ...evalOptions, instrumentCache: false };
   const original = originalCode.includes("@disableNonForgetInSprout")
     ? null
-    : await doEval(originalCode);
-  return compareResults(original, compiled);
+    : await doEval(originalCode, originalEvalOptions);
+  return compareResults(original, compiled, { assertNoOverInvalidation });
 }
