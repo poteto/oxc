@@ -681,8 +681,7 @@ impl ReactGenerator {
                     0 => {
                         let _ = writeln!(out, "  for (const item of {src_arr}) {{");
                         let _ = writeln!(out, "    {total} += 1;");
-                        if self.config.allow_known_hangs && rng.random_bool(0.15) {
-                            // Known HEAD Bug 1 trigger (guarded behind `allow_known_hangs`).
+                        if rng.random_bool(0.15) {
                             let _ = writeln!(out, "    {acc} = [item, ...{acc}];");
                         } else if rng.random_bool(0.5) {
                             let _ = writeln!(out, "    {acc}.push(item);");

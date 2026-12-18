@@ -1,0 +1,65 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/repro-async-callable-prepend-array-spread-loop.js
+---
+import { c as _c } from "react/compiler-runtime";
+function Component(t0) {
+	const $ = _c(7);
+	const { items } = t0;
+	let total;
+	if ($[0] !== items) {
+		total = 0;
+		items.forEach((x) => {
+			total = total + x;
+		});
+		$[0] = items;
+		$[1] = total;
+	} else {
+		total = $[1];
+	}
+	let reversed;
+	if ($[2] !== items) {
+		reversed = [];
+		for (const item of items) {
+			reversed = [item, ...reversed];
+		}
+		$[2] = items;
+		$[3] = reversed;
+	} else {
+		reversed = $[3];
+	}
+	const t1 = total;
+	const t2 = reversed.join(",");
+	let t3;
+	if ($[4] !== t2 || $[5] !== total) {
+		t3 = <div data-total={t1}>{t2}</div>;
+		$[4] = t2;
+		$[5] = total;
+		$[6] = t3;
+	} else {
+		t3 = $[6];
+	}
+	return t3;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{ items: [
+		1,
+		2,
+		3
+	] }],
+	sequentialRenders: [
+		{ items: [
+			1,
+			2,
+			3
+		] },
+		{ items: [
+			1,
+			2,
+			3
+		] },
+		{ items: [4, 5] },
+		{ items: [4, 5] }
+	]
+};

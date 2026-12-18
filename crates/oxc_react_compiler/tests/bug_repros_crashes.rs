@@ -95,7 +95,6 @@ fn async_callable_fixpoint_worker_subprocess() {
 }
 
 #[test]
-#[should_panic(expected = "async-callable fixpoint: compile/lint timed out")]
 fn async_callable_contexts_prepending_array_spread_loop() {
     let status = run_self_subprocess_with_timeout(
         "async_callable_fixpoint_worker_subprocess",

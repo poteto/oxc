@@ -39,15 +39,30 @@ impl Default for Arguments {
     }
 }
 
+/// Maximum positional array/argument index tracked individually in `Arguments`.
+/// Widening shifted numeric indices at or beyond this bound into the unknown-key
+/// bucket (`None`) keeps the property-key lattice finite so loop fixpoints such
+/// as `reversed = [item, ...reversed]` always converge.
+const MAX_TRACKED_ELEMENT_INDEX: usize = 32;
+
 impl Arguments {
     fn append(&mut self, other: &Self) {
         for (key, values) in &other.elements {
             let key = self.length.and_then(|offset| {
-                key.as_ref()?.parse::<usize>().ok()?.checked_add(offset).map(|i| i.to_string())
+                key.as_ref()?
+                    .parse::<usize>()
+                    .ok()?
+                    .checked_add(offset)
+                    .filter(|&i| i < MAX_TRACKED_ELEMENT_INDEX)
+                    .map(|i| i.to_string())
             });
             self.elements.entry(key).or_default().extend(values);
         }
-        self.length = self.length.zip(other.length).and_then(|(a, b)| a.checked_add(b));
+        self.length = self
+            .length
+            .zip(other.length)
+            .and_then(|(a, b)| a.checked_add(b))
+            .filter(|&len| len <= MAX_TRACKED_ELEMENT_INDEX);
     }
 
     fn merge(&mut self, other: &Self) {
