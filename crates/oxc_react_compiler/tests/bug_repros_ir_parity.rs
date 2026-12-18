@@ -336,7 +336,6 @@ function Component({ cond, a, b }) {
 // =============================================================================
 
 #[test]
-#[should_panic(expected = "join_ref_access_types must be associative")]
 fn ref_access_lattice_associativity() {
     let mut opts = PluginOptions::default();
     opts.environment.validate_ref_access_during_render = true;

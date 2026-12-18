@@ -42,19 +42,35 @@ fn next_ref_id() -> RefId {
 /// prevent the environment from stabilizing.
 #[derive(Debug, Clone)]
 enum RefAccessType {
+    /// Bottom (`⊥`) of the join-semilattice: no ref-access information yet.
     None,
+    /// Non-ref value whose tag is neither definitely `Nullable` nor a single-ref `Guard`
+    /// (the join of incompatible `Guard`/`Nullable` tags).
+    Other,
     Nullable,
-    Guard { ref_id: RefId },
-    Ref { ref_id: RefId },
-    RefValue { span: Option<Span>, ref_span: Option<Span>, ref_id: Option<RefId> },
-    Structure { value: Option<Box<RefAccessRefType>>, fn_type: Option<RefFnType> },
+    Guard {
+        ref_id: RefId,
+    },
+    Ref {
+        ref_id: RefId,
+    },
+    RefValue {
+        span: Option<Span>,
+        ref_span: Option<Span>,
+        ref_id: Option<RefId>,
+    },
+    Structure {
+        value: Option<Box<RefAccessRefType>>,
+        fn_type: Option<RefFnType>,
+    },
 }
 
 impl PartialEq for RefAccessType {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (RefAccessType::None, RefAccessType::None) => true,
-            (RefAccessType::Nullable, RefAccessType::Nullable) => true,
+            (RefAccessType::None, RefAccessType::None)
+            | (RefAccessType::Other, RefAccessType::Other)
+            | (RefAccessType::Nullable, RefAccessType::Nullable) => true,
             (RefAccessType::Guard { ref_id: a }, RefAccessType::Guard { ref_id: b }) => a == b,
             (RefAccessType::Ref { .. }, RefAccessType::Ref { .. }) => true,
             (RefAccessType::RefValue { span: a, .. }, RefAccessType::RefValue { span: b, .. }) => {
@@ -128,7 +144,7 @@ impl RefAccessType {
                     return false;
                 }
                 match &*fn_type.return_type {
-                    Self::None | Self::Nullable => {}
+                    Self::None | Self::Other | Self::Nullable => {}
                     Self::Structure { value, fn_type } => pending.push((value, fn_type)),
                     Self::Guard { .. } | Self::Ref { .. } | Self::RefValue { .. } => return false,
                 }
@@ -183,10 +199,10 @@ impl RefAccessType {
 fn join_ref_access_ref_types(a: &RefAccessRefType, b: &RefAccessRefType) -> RefAccessRefType {
     match (a, b) {
         (
-            RefAccessRefType::RefValue { ref_id: a_id, .. },
-            RefAccessRefType::RefValue { ref_id: b_id, .. },
+            RefAccessRefType::RefValue { ref_id: a_id, span: a_span, .. },
+            RefAccessRefType::RefValue { ref_id: b_id, span: b_span, .. },
         ) => {
-            if a_id == b_id {
+            if a_id == b_id && a_span == b_span {
                 a.clone()
             } else {
                 RefAccessRefType::RefValue { span: None, ref_span: None, ref_id: None }
@@ -226,18 +242,29 @@ fn join_ref_access_ref_types(a: &RefAccessRefType, b: &RefAccessRefType) -> RefA
     }
 }
 
+// Unlike the TS implementation, incompatible non-ref tags (`Guard(a)` with
+// `Guard(b)` for `a != b`, or `Guard` with `Nullable`) widen to `Other` rather
+// than collapsing back to bottom `None`, making the join associative,
+// commutative, idempotent, and operand-order independent.
 fn join_ref_access_types(a: &RefAccessType, b: &RefAccessType) -> RefAccessType {
     match (a, b) {
         (RefAccessType::None, other) | (other, RefAccessType::None) => other.clone(),
         (RefAccessType::Guard { ref_id: a_id }, RefAccessType::Guard { ref_id: b_id }) => {
-            if a_id == b_id { a.clone() } else { RefAccessType::None }
+            if a_id == b_id { a.clone() } else { RefAccessType::Other }
         }
         (RefAccessType::Guard { .. }, RefAccessType::Nullable)
-        | (RefAccessType::Nullable, RefAccessType::Guard { .. }) => RefAccessType::None,
-        (RefAccessType::Guard { .. }, other) | (other, RefAccessType::Guard { .. }) => {
+        | (RefAccessType::Nullable, RefAccessType::Guard { .. })
+        | (
+            RefAccessType::Other,
+            RefAccessType::Other | RefAccessType::Nullable | RefAccessType::Guard { .. },
+        )
+        | (RefAccessType::Nullable | RefAccessType::Guard { .. }, RefAccessType::Other) => {
+            RefAccessType::Other
+        }
+        (RefAccessType::Other | RefAccessType::Guard { .. } | RefAccessType::Nullable, other)
+        | (other, RefAccessType::Other | RefAccessType::Guard { .. } | RefAccessType::Nullable) => {
             other.clone()
         }
-        (RefAccessType::Nullable, other) | (other, RefAccessType::Nullable) => other.clone(),
         _ => match (a.to_ref_type(), b.to_ref_type()) {
             (Some(a_ref), Some(b_ref)) => {
                 RefAccessType::from_ref_type(&join_ref_access_ref_types(&a_ref, &b_ref))
@@ -996,6 +1023,7 @@ fn validate_no_ref_access_in_render_impl(
                         let value = join_ref_access_types_many(&types_vec);
                         match &value {
                             RefAccessType::None
+                            | RefAccessType::Other
                             | RefAccessType::Guard { .. }
                             | RefAccessType::Nullable => {
                                 ref_env.set(instr.lvalue.identifier, RefAccessType::None);
@@ -1235,4 +1263,108 @@ fn validate_no_ref_access_in_render_impl(
     }
 
     join_ref_access_types_many(&return_values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_ref_access_types_forms_join_semilattice() {
+        let r1 = RefId::from_usize(1);
+        let r2 = RefId::from_usize(2);
+        let s1 = Some(Span::new(1, 5));
+        let s2 = Some(Span::new(10, 15));
+
+        let elements = vec![
+            RefAccessType::None,
+            RefAccessType::Other,
+            RefAccessType::Nullable,
+            RefAccessType::Guard { ref_id: r1 },
+            RefAccessType::Guard { ref_id: r2 },
+            RefAccessType::Ref { ref_id: r1 },
+            RefAccessType::Ref { ref_id: r2 },
+            RefAccessType::RefValue { span: s1, ref_span: None, ref_id: Some(r1) },
+            RefAccessType::RefValue { span: s2, ref_span: None, ref_id: Some(r1) },
+            RefAccessType::RefValue { span: s1, ref_span: None, ref_id: Some(r2) },
+            RefAccessType::RefValue { span: None, ref_span: None, ref_id: None },
+            RefAccessType::Structure {
+                value: None,
+                fn_type: Some(RefFnType {
+                    read_ref_effect: false,
+                    ref_access_span: None,
+                    return_type: Box::new(RefAccessType::Nullable),
+                }),
+            },
+            RefAccessType::Structure {
+                value: Some(Box::new(RefAccessRefType::Ref { ref_id: r1 })),
+                fn_type: Some(RefFnType {
+                    read_ref_effect: true,
+                    ref_access_span: s1,
+                    return_type: Box::new(RefAccessType::Guard { ref_id: r1 }),
+                }),
+            },
+            RefAccessType::Structure {
+                value: Some(Box::new(RefAccessRefType::RefValue {
+                    span: s2,
+                    ref_span: None,
+                    ref_id: Some(r2),
+                })),
+                fn_type: Some(RefFnType {
+                    read_ref_effect: false,
+                    ref_access_span: None,
+                    return_type: Box::new(RefAccessType::Guard { ref_id: r2 }),
+                }),
+            },
+        ];
+
+        // Identity (None is bottom) and idempotence.
+        for a in &elements {
+            assert_eq!(join_ref_access_types(&RefAccessType::None, a), *a);
+            assert_eq!(join_ref_access_types(a, &RefAccessType::None), *a);
+            assert_eq!(join_ref_access_types(a, a), *a);
+        }
+
+        // Commutativity for all pairs.
+        for a in &elements {
+            for b in &elements {
+                assert_eq!(
+                    join_ref_access_types(a, b),
+                    join_ref_access_types(b, a),
+                    "join not commutative for ({a:?}, {b:?})"
+                );
+            }
+        }
+
+        // Associativity for all triples.
+        for a in &elements {
+            for b in &elements {
+                let ab = join_ref_access_types(a, b);
+                for c in &elements {
+                    let ab_c = join_ref_access_types(&ab, c);
+                    let bc = join_ref_access_types(b, c);
+                    let a_bc = join_ref_access_types(a, &bc);
+                    assert_eq!(
+                        ab_c, a_bc,
+                        "join not associative for ({a:?}, {b:?}, {c:?}): ({ab_c:?}) != ({a_bc:?})"
+                    );
+                }
+            }
+        }
+
+        // Specific C8 counterexample: all permutations of [Guard(1), Guard(2), Nullable] yield Other.
+        let g1 = RefAccessType::Guard { ref_id: r1 };
+        let g2 = RefAccessType::Guard { ref_id: r2 };
+        let nul = RefAccessType::Nullable;
+        for perm in [
+            [g1.clone(), g2.clone(), nul.clone()],
+            [g1.clone(), nul.clone(), g2.clone()],
+            [g2.clone(), g1.clone(), nul.clone()],
+            [g2.clone(), nul.clone(), g1.clone()],
+            [nul.clone(), g1.clone(), g2.clone()],
+            [nul, g2, g1],
+        ] {
+            assert_eq!(join_ref_access_types_many(&perm), RefAccessType::Other);
+        }
+    }
 }
