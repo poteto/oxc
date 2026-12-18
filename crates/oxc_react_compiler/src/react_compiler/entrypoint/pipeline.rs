@@ -85,11 +85,59 @@ use crate::react_compiler_validation::validate_no_set_state_in_render;
 use crate::react_compiler_validation::validate_preserved_manual_memoization;
 use crate::react_compiler_validation::validate_static_components;
 use crate::react_compiler_validation::validate_use_memo;
+#[cfg(any(test, feature = "verify_ir"))]
+use crate::react_compiler_verify::{
+    self, HirCheckpointConfig, HirStage, ReactiveCheckpointConfig, ReactiveStage,
+};
 use crate::scope::*;
 
 use super::compile_result::FunctionCompile;
 use super::imports::ProgramContext;
 use crate::options::CompilerOutputMode;
+
+#[cfg(any(test, feature = "verify_ir"))]
+macro_rules! verify_hir_pass {
+    ($guard:expr, $hir:expr, $env:expr, $pass:literal, $stage:expr, dom: $dom:expr, nest: $nest:expr, inner: $inner:expr) => {
+        if let Some(ref guard) = $guard {
+            react_compiler_verify::checkpoint_hir(
+                guard,
+                $hir,
+                $env,
+                HirCheckpointConfig {
+                    pass: $pass,
+                    stage: $stage,
+                    check_dominance: $dom,
+                    check_nesting: $nest,
+                    check_inner: $inner,
+                },
+            );
+        }
+    };
+}
+
+#[cfg(not(any(test, feature = "verify_ir")))]
+macro_rules! verify_hir_pass {
+    ($($tt:tt)*) => {};
+}
+
+#[cfg(any(test, feature = "verify_ir"))]
+macro_rules! verify_reactive_pass {
+    ($guard:expr, $rf:expr, $env:expr, $pass:literal, $stage:expr) => {
+        if let Some(ref guard) = $guard {
+            react_compiler_verify::checkpoint_reactive(
+                guard,
+                $rf,
+                $env,
+                ReactiveCheckpointConfig { pass: $pass, stage: $stage },
+            );
+        }
+    };
+}
+
+#[cfg(not(any(test, feature = "verify_ir")))]
+macro_rules! verify_reactive_pass {
+    ($($tt:tt)*) => {};
+}
 
 /// Run the compilation pipeline on a single function.
 ///
@@ -117,6 +165,13 @@ pub fn compile_fn<'a, const EMIT: bool>(
     env.memo_cache_name = context.memo_cache_name;
     env.seed_uid_known_names(context.known_referenced_names());
 
+    #[cfg(any(test, feature = "verify_ir"))]
+    let verify_guard = react_compiler_verify::enter_compile_fn();
+    #[cfg(any(test, feature = "verify_ir"))]
+    let mut hir_stage = HirStage::default();
+    #[cfg(any(test, feature = "verify_ir"))]
+    let mut rf_stage = ReactiveStage::default();
+
     let mut hir = lower(func, scope, &mut env)?;
 
     // Check for Invariant errors after lowering, before logging HIR.
@@ -136,7 +191,10 @@ pub fn compile_fn<'a, const EMIT: bool>(
         return Ok(FunctionCompile::Skipped(reason));
     }
 
+    verify_hir_pass!(verify_guard, &hir, &env, "01_lower", hir_stage, dom: false, nest: false, inner: true);
+
     prune_maybe_throws(&mut hir, &mut env)?;
+    verify_hir_pass!(verify_guard, &hir, &env, "02_prune_maybe_throws_1", hir_stage, dom: false, nest: false, inner: true);
 
     validate_context_variable_lvalues(&hir, &mut env)?;
 
@@ -144,23 +202,42 @@ pub fn compile_fn<'a, const EMIT: bool>(
     log_errors_as_events(&void_memo_errors, context);
 
     drop_manual_memoization(&mut hir, &mut env)?;
+    verify_hir_pass!(verify_guard, &hir, &env, "03_drop_manual_memoization", hir_stage, dom: false, nest: false, inner: true);
 
     inline_immediately_invoked_function_expressions(&mut hir, &mut env)?;
+    verify_hir_pass!(verify_guard, &hir, &env, "04_inline_iifes", hir_stage, dom: false, nest: false, inner: true);
 
     merge_consecutive_blocks(&mut hir, &mut env.functions, env.allocator)?;
+    verify_hir_pass!(verify_guard, &hir, &env, "05_merge_consecutive_blocks", hir_stage, dom: false, nest: false, inner: true);
 
     assert_consistent_identifiers(&hir, &env.identifiers)?;
     assert_terminal_successors_exist(&hir)?;
 
     enter_ssa(&mut hir, &mut env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_ssa = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "06_enter_ssa", hir_stage, dom: true, nest: false, inner: true);
 
     eliminate_redundant_phi(&mut hir, &mut env);
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_elim_redundant_phi = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "07_eliminate_redundant_phi", hir_stage, dom: true, nest: false, inner: true);
 
     assert_consistent_identifiers(&hir, &env.identifiers)?;
 
     constant_propagation(&mut hir, &mut env)?;
+    verify_hir_pass!(verify_guard, &hir, &env, "08_constant_propagation", hir_stage, dom: true, nest: false, inner: true);
 
     infer_types(&mut hir, &mut env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_infer_types = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "09_infer_types", hir_stage, dom: false, nest: false, inner: true);
 
     if env.enable_validations() {
         if env.config.validate_hooks_usage {
@@ -173,6 +250,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
     }
 
     optimize_props_method_calls(&mut hir, &env);
+    verify_hir_pass!(verify_guard, &hir, &env, "10_optimize_props_method_calls", hir_stage, dom: true, nest: false, inner: true);
 
     // Async function components are Server Components: they render once per
     // request and never re-render, so `Date.now()` / `Math.random()` are not a
@@ -189,18 +267,36 @@ pub fn compile_fn<'a, const EMIT: bool>(
     if env.has_invariant_errors() {
         return Err(env.take_invariant_errors());
     }
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.inner_post_analyse = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "11_analyse_functions", hir_stage, dom: true, nest: false, inner: true);
 
     infer_mutation_aliasing_effects(&mut hir, &mut env, false)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_aliasing_effects = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "12_infer_mutation_aliasing_effects", hir_stage, dom: false, nest: false, inner: false);
 
     if env.output_mode == OutputMode::Ssr {
         optimize_for_ssr(&mut hir, &env);
+        verify_hir_pass!(verify_guard, &hir, &env, "13_optimize_for_ssr", hir_stage, dom: true, nest: false, inner: false);
     }
 
     dead_code_elimination(&mut hir, &env);
+    verify_hir_pass!(verify_guard, &hir, &env, "14_dead_code_elimination", hir_stage, dom: true, nest: false, inner: true);
 
     prune_maybe_throws(&mut hir, &mut env)?;
+    verify_hir_pass!(verify_guard, &hir, &env, "15_prune_maybe_throws_2", hir_stage, dom: true, nest: false, inner: true);
 
     infer_mutation_aliasing_ranges(&mut hir, &mut env, false)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_aliasing_ranges = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "16_infer_mutation_aliasing_ranges", hir_stage, dom: false, nest: false, inner: false);
 
     if env.enable_validations() {
         validate_locals_not_reassigned_after_render(&hir, &mut env);
@@ -254,6 +350,11 @@ pub fn compile_fn<'a, const EMIT: bool>(
                 && calls_effect_hook(&hir, &env)
             {
                 infer_reactive_places(&mut hir, &mut env)?;
+                #[cfg(any(test, feature = "verify_ir"))]
+                {
+                    hir_stage.post_reactive_places = true;
+                }
+                verify_hir_pass!(verify_guard, &hir, &env, "17_infer_reactive_places", hir_stage, dom: false, nest: false, inner: false);
                 validate_exhaustive_dependencies(&mut hir, &mut env)?;
             }
         }
@@ -261,6 +362,11 @@ pub fn compile_fn<'a, const EMIT: bool>(
     }
 
     infer_reactive_places(&mut hir, &mut env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_reactive_places = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "17_infer_reactive_places", hir_stage, dom: false, nest: false, inner: false);
 
     if env.enable_validations()
         && (env.config.validate_exhaustive_memoization_dependencies
@@ -270,6 +376,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
     }
 
     rewrite_instruction_kinds_based_on_reassignment(&mut hir, &env)?;
+    verify_hir_pass!(verify_guard, &hir, &env, "18_rewrite_instruction_kinds", hir_stage, dom: false, nest: false, inner: true);
 
     if env.enable_validations()
         && env.config.validate_static_components
@@ -286,84 +393,242 @@ pub fn compile_fn<'a, const EMIT: bool>(
         // inside render helper functions).
         if EMIT {
             hoist_jsx_prop_literals(&mut hir, &mut env, &context.opts);
+            #[cfg(any(test, feature = "verify_ir"))]
+            {
+                hir_stage.post_hoist_jsx_literals = true;
+            }
+            verify_hir_pass!(verify_guard, &hir, &env, "19_hoist_jsx_prop_literals", hir_stage, dom: true, nest: false, inner: true);
         }
         infer_reactive_scope_variables(&mut hir, &mut env)?;
+        #[cfg(any(test, feature = "verify_ir"))]
+        {
+            hir_stage.post_scope_vars = true;
+        }
+        verify_hir_pass!(verify_guard, &hir, &env, "20_infer_reactive_scope_variables", hir_stage, dom: false, nest: false, inner: false);
     }
 
     let fbt_operands = memoize_fbt_and_macro_operands_in_same_scope(&hir, &mut env);
+    verify_hir_pass!(verify_guard, &hir, &env, "21_memoize_fbt_and_macro_operands", hir_stage, dom: false, nest: false, inner: false);
 
     if env.config.enable_jsx_outlining {
         outline_jsx(&mut hir, &mut env);
+        verify_hir_pass!(verify_guard, &hir, &env, "22_outline_jsx", hir_stage, dom: true, nest: false, inner: true);
+        #[cfg(any(test, feature = "verify_ir"))]
+        if let Some(ref guard) = verify_guard {
+            let outlined = env.take_outlined_functions();
+            react_compiler_verify::checkpoint_outlined_hir(
+                guard,
+                &outlined,
+                &env,
+                "22b_outlined_jsx_fn",
+                HirStage::for_outlined_jsx(),
+            );
+            for entry in outlined {
+                env.outline_function(entry.func, entry.fn_type);
+            }
+        }
     }
 
     if env.config.enable_name_anonymous_functions {
         name_anonymous_functions(&mut hir, &mut env);
+        verify_hir_pass!(verify_guard, &hir, &env, "23_name_anonymous_functions", hir_stage, dom: false, nest: false, inner: true);
     }
 
     if env.config.enable_function_outlining {
+        #[cfg(any(test, feature = "verify_ir"))]
+        let prev_outlined_count = if verify_guard.is_some() {
+            let prev = env.take_outlined_functions();
+            let count = prev.len();
+            for entry in prev {
+                env.outline_function(entry.func, entry.fn_type);
+            }
+            count
+        } else {
+            0
+        };
         outline_functions(&mut hir, &mut env, &fbt_operands, &context.opts)?;
+        verify_hir_pass!(verify_guard, &hir, &env, "24_outline_functions", hir_stage, dom: true, nest: false, inner: true);
+        #[cfg(any(test, feature = "verify_ir"))]
+        if let Some(ref guard) = verify_guard {
+            let outlined = env.take_outlined_functions();
+            react_compiler_verify::checkpoint_outlined_hir(
+                guard,
+                &outlined[prev_outlined_count..],
+                &env,
+                "24b_outlined_fn",
+                HirStage::for_outlined_function(),
+            );
+            for entry in outlined {
+                env.outline_function(entry.func, entry.fn_type);
+            }
+        }
     }
 
     align_method_call_scopes(&mut hir, &mut env);
+    verify_hir_pass!(verify_guard, &hir, &env, "25_align_method_call_scopes", hir_stage, dom: false, nest: false, inner: true);
 
     align_object_method_scopes(&mut hir, &mut env);
+    verify_hir_pass!(verify_guard, &hir, &env, "26_align_object_method_scopes", hir_stage, dom: false, nest: false, inner: true);
 
     prune_unused_labels_hir(&mut hir);
+    verify_hir_pass!(verify_guard, &hir, &env, "27_prune_unused_labels_hir", hir_stage, dom: true, nest: false, inner: true);
 
     align_reactive_scopes_to_block_scopes_hir(&mut hir, &mut env);
+    verify_hir_pass!(verify_guard, &hir, &env, "28_align_reactive_scopes_to_block_scopes_hir", hir_stage, dom: false, nest: false, inner: false);
 
     merge_overlapping_reactive_scopes_hir(&mut hir, &mut env);
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_merge_scopes = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "29_merge_overlapping_reactive_scopes_hir", hir_stage, dom: false, nest: true, inner: false);
 
     assert_valid_block_nesting(&hir, &env)?;
 
     build_reactive_scope_terminals_hir(&mut hir, &mut env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_scope_terminals = true;
+        hir_stage.expect_all_scopes_have_terminals = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "30_build_reactive_scope_terminals_hir", hir_stage, dom: true, nest: true, inner: false);
 
     assert_valid_block_nesting(&hir, &env)?;
 
     flatten_reactive_loops_hir(&mut hir);
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_flatten_loops = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "31_flatten_reactive_loops_hir", hir_stage, dom: false, nest: false, inner: false);
 
     flatten_scopes_with_hooks_or_use_hir(&mut hir, &env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.expect_all_scopes_have_terminals = false;
+        hir_stage.post_flatten_hooks = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "32_flatten_scopes_with_hooks_or_use_hir", hir_stage, dom: false, nest: false, inner: false);
 
     assert_terminal_successors_exist(&hir)?;
     assert_terminal_preds_exist(&hir)?;
 
     propagate_scope_dependencies_hir(&mut hir, &mut env);
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        hir_stage.post_propagate_deps = true;
+    }
+    verify_hir_pass!(verify_guard, &hir, &env, "33_propagate_scope_dependencies_hir", hir_stage, dom: false, nest: false, inner: false);
 
     let mut reactive_fn = build_reactive_function(&hir, &env)?;
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "34_build_reactive_function", rf_stage);
 
-    assert_well_formed_break_targets(&reactive_fn, &env);
+    assert_well_formed_break_targets(&reactive_fn, &env)?;
 
     prune_unused_labels(&mut reactive_fn, &env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        rf_stage.post_prune_unused_labels = true;
+    }
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "35_prune_unused_labels", rf_stage);
 
     assert_scope_instructions_within_scopes(&reactive_fn, &env)?;
 
     prune_non_escaping_scopes(&mut reactive_fn, &mut env)?;
+    verify_reactive_pass!(
+        verify_guard,
+        &reactive_fn,
+        &env,
+        "36_prune_non_escaping_scopes",
+        rf_stage
+    );
 
     prune_non_reactive_dependencies(&mut reactive_fn, &mut env);
+    verify_reactive_pass!(
+        verify_guard,
+        &reactive_fn,
+        &env,
+        "37_prune_non_reactive_dependencies",
+        rf_stage
+    );
 
     prune_unused_scopes(&mut reactive_fn, &env)?;
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "38_prune_unused_scopes", rf_stage);
 
     merge_reactive_scopes_that_invalidate_together(&mut reactive_fn, &mut env)?;
+    verify_reactive_pass!(
+        verify_guard,
+        &reactive_fn,
+        &env,
+        "39_merge_reactive_scopes_that_invalidate_together",
+        rf_stage
+    );
 
     prune_always_invalidating_scopes(&mut reactive_fn, &env)?;
+    verify_reactive_pass!(
+        verify_guard,
+        &reactive_fn,
+        &env,
+        "40_prune_always_invalidating_scopes",
+        rf_stage
+    );
 
     propagate_early_returns(&mut reactive_fn, &mut env);
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        rf_stage.post_propagate_early_returns = true;
+    }
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "41_propagate_early_returns", rf_stage);
 
     prune_unused_lvalues(&mut reactive_fn, &env);
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "42_prune_unused_lvalues", rf_stage);
 
     promote_used_temporaries(&mut reactive_fn, &mut env);
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        rf_stage.post_promote_used_temporaries = true;
+    }
+    verify_reactive_pass!(
+        verify_guard,
+        &reactive_fn,
+        &env,
+        "43_promote_used_temporaries",
+        rf_stage
+    );
 
     extract_scope_declarations_from_destructuring(&mut reactive_fn, &mut env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        rf_stage.post_extract_destructuring = true;
+    }
+    verify_reactive_pass!(
+        verify_guard,
+        &reactive_fn,
+        &env,
+        "44_extract_scope_declarations_from_destructuring",
+        rf_stage
+    );
 
     stabilize_block_ids(&mut reactive_fn, &mut env);
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "45_stabilize_block_ids", rf_stage);
 
     let unique_identifiers = rename_variables(&mut reactive_fn, &mut env);
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        rf_stage.post_rename_variables = true;
+    }
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "46_rename_variables", rf_stage);
 
     for name in &unique_identifiers {
         context.add_new_reference(*name);
     }
 
     prune_hoisted_contexts(&mut reactive_fn, &env)?;
+    #[cfg(any(test, feature = "verify_ir"))]
+    {
+        rf_stage.post_prune_hoisted_contexts = true;
+    }
+    verify_reactive_pass!(verify_guard, &reactive_fn, &env, "47_prune_hoisted_contexts", rf_stage);
 
     if env.config.enable_preserve_existing_memoization_guarantees
         || env.config.validate_preserve_existing_memoization_guarantees
@@ -384,17 +649,20 @@ pub fn compile_fn<'a, const EMIT: bool>(
     // reinstated (or dropped) once the oxc back-end emits real function bodies.
 
     let output = if EMIT {
-        Some(
-            codegen_function(
-                ast,
-                &reactive_fn,
-                &mut env,
-                unique_identifiers,
-                fbt_operands,
-                &context.opts,
-            )
-            .map_err(Diagnostics::from)?,
+        let codegen_fn = codegen_function(
+            ast,
+            &reactive_fn,
+            &mut env,
+            unique_identifiers,
+            fbt_operands,
+            &context.opts,
         )
+        .map_err(Diagnostics::from)?;
+        #[cfg(any(test, feature = "verify_ir"))]
+        if let Some(ref guard) = verify_guard {
+            react_compiler_verify::checkpoint_codegen(guard, &reactive_fn, &codegen_fn, &env);
+        }
+        Some(codegen_fn)
     } else {
         None
     };

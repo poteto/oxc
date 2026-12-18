@@ -14,6 +14,8 @@ mod react_compiler_ssa;
 mod react_compiler_typeinference;
 mod react_compiler_utils;
 mod react_compiler_validation;
+#[cfg(any(test, feature = "verify_ir"))]
+mod react_compiler_verify;
 
 use crate::react_compiler::entrypoint::imports::{
     get_react_compiler_runtime_module, has_memo_cache_function_import, validate_restricted_imports,
@@ -42,6 +44,10 @@ pub use crate::react_compiler_hir::type_config::{
     ValueKind, ValueReason,
 };
 pub use crate::react_compiler_utils::FxIndexMap;
+#[cfg(any(test, feature = "verify_ir"))]
+pub use crate::react_compiler_verify::{
+    IrViolation, VerifyFunctionScope, VerifyMode, VerifyOptions, verify_program_ast,
+};
 
 use oxc_ast::ast::Program;
 use oxc_diagnostics::Diagnostics;
@@ -159,4 +165,34 @@ pub fn lint<'a>(
         };
     let diagnostics = diagnostics.into_vec().into_iter().map(diagnostics::categorize).collect();
     LintResult { diagnostics, fatal }
+}
+
+/// Compile a pre-parsed program while running per-pass IR invariant verification,
+/// returning both the [`CompileResult`] and any structured [`IrViolation`]s.
+#[cfg(any(test, feature = "verify_ir"))]
+pub fn compile_and_verify<'a>(
+    program: &Program<'a>,
+    semantic: &Semantic<'_>,
+    allocator: &'a Allocator,
+    options: PluginOptions,
+    verify_options: VerifyOptions,
+) -> (CompileResult<'a>, Vec<IrViolation>) {
+    react_compiler_verify::with_verify_session(verify_options, || {
+        compile(program, semantic, allocator, options)
+    })
+}
+
+/// Lint a pre-parsed program while running per-pass IR invariant verification,
+/// returning both the [`LintResult`] and any structured [`IrViolation`]s.
+#[cfg(any(test, feature = "verify_ir"))]
+pub fn lint_and_verify<'a>(
+    program: &Program<'a>,
+    semantic: &Semantic<'_>,
+    allocator: &'a Allocator,
+    options: PluginOptions,
+    verify_options: VerifyOptions,
+) -> (LintResult, Vec<IrViolation>) {
+    react_compiler_verify::with_verify_session(verify_options, || {
+        lint(program, semantic, allocator, options)
+    })
 }

@@ -27,6 +27,9 @@ include = ["src/**/*", "examples/**/*", "LICENSE", "README.md", "CHANGELOG.md"]
 [lib]
 doctest = false
 
+[features]
+verify_ir = []
+
 [dependencies]
 lazy-regex = { workspace = true }
 oxc_allocator = { workspace = true }
