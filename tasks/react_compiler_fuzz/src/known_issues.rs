@@ -89,15 +89,6 @@ pub fn match_known_issue(
             Some("KNOWN-compiled-fn-dropped-generic-type-params")
         }
 
-        // Bug 3: `ox_emit_store` fails to declare promoted temporary `t<N>` for
-        // inline `InstructionKind::Reassign` inside compound literals.
-        // (`codegen_reactive_function.rs:1787-1797`)
-        (_, OracleKind::NewlyUnresolvedReference)
-            if sig.message == "undeclared compiler temporary (t<N>)" =>
-        {
-            Some("KNOWN-BUG-3-inline-assign-undeclared-temp")
-        }
-
         // Bug 8: sloppy-mode destructured/rest parameter named `let` lowered into
         // illegal `const { let } = t0` / `const let = t0`.
         // (`build_hir.rs:773-797`)

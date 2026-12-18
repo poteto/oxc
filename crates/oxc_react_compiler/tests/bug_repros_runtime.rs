@@ -141,7 +141,6 @@ export function Component({ str }: { str: string }) {
 /// Inline `InstructionKind::Reassign` with a promoted temporary
 /// lvalue must declare its temporary and preserve assignment-before-read ordering.
 #[test]
-#[should_panic(expected = "inline reassign must have zero newly unresolved references")]
 fn inline_reassign_promoted_temp() {
     let src = r"
 export function Component({ pos }: { pos: number }) {

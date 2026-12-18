@@ -504,7 +504,8 @@ export function SsrMethod() {
             panic_res.failures
         );
 
-        // 4. True-positive filtered `U_compiled \ U_orig` detection (known Bug 3 undeclared temp).
+        // 4. Inline reassignment with a promoted temporary (formerly Bug 3) now compiles
+        // cleanly with zero newly unresolved references.
         let bug3_repro = r"
 export function InlineAssign({ pos }: any) {
   let start;
@@ -516,12 +517,10 @@ export function InlineAssign({ pos }: any) {
 }
 ";
         let bug3_res = runner.check(bug3_repro, st, FuzzProfile::Default, "bug3", None);
+        assert!(bug3_res.rewritten, "expected InlineAssign to be compiled");
         assert!(
-            bug3_res.failures.iter().any(|f| {
-                f.signature.oracle_kind == OracleKind::NewlyUnresolvedReference
-                    && f.known_issue == Some("KNOWN-BUG-3-inline-assign-undeclared-temp")
-            }),
-            "expected Bug 3 undeclared temp detection, got: {:?}",
+            bug3_res.failures.is_empty(),
+            "expected fixed Bug 3 repro to have zero failures, got: {:?}",
             bug3_res.failures
         );
 

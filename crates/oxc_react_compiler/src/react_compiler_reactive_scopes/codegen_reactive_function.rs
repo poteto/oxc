@@ -1813,17 +1813,14 @@ fn ox_emit_store<'a>(
                 rhs,
                 &cx.ast,
             );
-            if let Some(ref lvalue_place) = instr.lvalue {
-                let is_store_context = matches!(
-                    &instr.value,
-                    ReactiveValue::Instruction(InstructionValue::StoreContext { .. })
-                );
-                if !is_store_context {
-                    let ident = &cx.env.identifiers[lvalue_place.identifier];
-                    let value = &*cx.ast.allocator().alloc(OxValue::Expression(expr));
-                    cx.temp.insert(ident.declaration_id, Some(value));
-                    return Ok(None);
-                }
+            if instr.lvalue.is_some() {
+                // Unlike the TS implementation, delegate all reassigned stores with a
+                // live result lvalue to `ox_codegen_instruction` (not only
+                // `StoreContext`). When `promote_used_temporaries` promotes the lvalue
+                // to a named temporary (`tN`), bypassing `ox_codegen_instruction` leaves
+                // `tN` undeclared and defers the assignment's side effect until a later
+                // scope reads `cx.temp`. Unnamed temporaries are still stored in
+                // `cx.temp` by `ox_codegen_instruction` and return `Ok(None)`.
                 let stmt = ox_codegen_instruction(cx, instr, OxValue::Expression(expr))?;
                 if matches!(stmt, oxc::Statement::EmptyStatement(_)) {
                     return Ok(None);
