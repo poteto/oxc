@@ -219,7 +219,6 @@ export function Component({ a, d = 0, items = [] }: any = {}) {
 /// Parenthesized and TS non-null method callees must lower to `MethodCall`
 /// and track the receiver (`props.items`), not the prototype method (`props.items.join`).
 #[test]
-#[should_panic(expected = "method callee must track receiver `props.items` as dependency")]
 fn paren_and_nonnull_method_callee_tracks_receiver_dep() {
     let cases = [
         (

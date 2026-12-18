@@ -136,17 +136,21 @@ fn run_metamorphic_suite(fast_slice: bool) {
     if fast_slice {
         fixtures.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let allowlisted_paths: BTreeSet<&str> = KNOWN_BUGS.iter().map(|&(_, p)| p).collect();
-        let mut selected = Vec::with_capacity(allowlisted_paths.len() + 90);
-        let mut remainder_idx = 0usize;
+        let mut selected = Vec::with_capacity(260);
+        let mut remainder = Vec::with_capacity(fixtures.len());
         for fixture in fixtures {
             if allowlisted_paths.contains(fixture.rel_path.as_str()) {
                 selected.push(fixture);
             } else if !FAST_SLICE_EXCLUDED_STRESS_FIXTURES.contains(&fixture.rel_path.as_str()) {
-                // Deterministic stratified sample of non-allowlisted fixtures across subdirectories.
-                if remainder_idx.is_multiple_of(28) {
-                    selected.push(fixture);
-                }
-                remainder_idx += 1;
+                remainder.push(fixture);
+            }
+        }
+        // Keep a stable ~255-fixture stratified fast slice even as `KNOWN_BUGS` shrinks.
+        let extra_target = 255usize.saturating_sub(selected.len()).max(70);
+        let stride = (remainder.len() / extra_target).max(1);
+        for (idx, fixture) in remainder.into_iter().enumerate() {
+            if idx.is_multiple_of(stride) {
+                selected.push(fixture);
             }
         }
         fixtures = selected;

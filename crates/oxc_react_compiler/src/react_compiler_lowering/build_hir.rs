@@ -3643,6 +3643,20 @@ fn lower_optional_member_expression_impl<'a>(
     Ok(result)
 }
 
+/// Unwrap transparent `ParenthesizedExpression` and `TSNonNullExpression`
+/// wrappers on a call callee. Both preserve the ECMAScript Reference Record
+/// (`this` binding) and have no runtime effect, so `(obj.m)(x)`, `obj.m!(x)`,
+/// and `(obj.m)?.(x)` lower to `MethodCall` rather than `CallExpression`.
+fn unwrap_method_callee<'a, 'b>(mut expr: &'b oxc::Expression<'a>) -> &'b oxc::Expression<'a> {
+    loop {
+        match expr {
+            oxc::Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            oxc::Expression::TSNonNullExpression(t) => expr = &t.expression,
+            _ => return expr,
+        }
+    }
+}
+
 /// Lower an oxc optional `CallExpression` (a call link inside a `ChainExpression`).
 /// `parent_alternate` threads the shared null/undefined block.
 fn lower_optional_call_expression_impl<'a>(
@@ -3690,8 +3704,15 @@ fn lower_optional_call_expression_impl<'a>(
     let mut callee_info: Option<CalleeInfo> = None;
 
     let test_block = builder.try_enter(BlockKind::Value, |builder, _block_id| {
-        match &call.callee {
-            oxc::Expression::CallExpression(opt_call) if expr_contains_optional(&call.callee) => {
+        // Unlike the TS implementation, unwrap both `ParenthesizedExpression`
+        // (preserved by Oxc's parser) and `TSNonNullExpression` on method
+        // callees so the receiver stays the `this` value and a reactive dependency.
+        let unwrapped_callee = unwrap_method_callee(&call.callee);
+        match unwrapped_callee {
+            oxc::Expression::CallExpression(opt_call)
+                if matches!(&call.callee, oxc::Expression::CallExpression(_))
+                    && expr_contains_optional(&call.callee) =>
+            {
                 let value =
                     lower_optional_call_expression_impl(builder, opt_call, Some(alternate))?;
                 let value_place = lower_value_to_temporary(builder, value)?;
@@ -3700,9 +3721,9 @@ fn lower_optional_call_expression_impl<'a>(
             oxc::Expression::StaticMemberExpression(_)
             | oxc::Expression::ComputedMemberExpression(_)
             | oxc::Expression::PrivateFieldExpression(_)
-                if expr_contains_optional(&call.callee) =>
+                if expr_contains_optional(unwrapped_callee) =>
             {
-                let callee_member = call.callee.as_member_expression().unwrap();
+                let callee_member = unwrapped_callee.as_member_expression().unwrap();
                 let (obj, value) =
                     lower_optional_member_expression_impl(builder, callee_member, Some(alternate))?;
                 callee_info = Some(CalleeInfo::MethodCall { receiver: obj, property: value });
@@ -3710,7 +3731,7 @@ fn lower_optional_call_expression_impl<'a>(
             oxc::Expression::StaticMemberExpression(_)
             | oxc::Expression::ComputedMemberExpression(_)
             | oxc::Expression::PrivateFieldExpression(_) => {
-                let callee_member = call.callee.as_member_expression().unwrap();
+                let callee_member = unwrapped_callee.as_member_expression().unwrap();
                 let lowered = lower_member_expression(builder, callee_member)?;
                 let property_place = lower_value_to_temporary(builder, lowered.value)?;
                 callee_info = Some(CalleeInfo::MethodCall {
@@ -3718,39 +3739,13 @@ fn lower_optional_call_expression_impl<'a>(
                     property: property_place,
                 });
             }
-            // `a?.b!()`: as above, lower the optional link inside the assertion.
-            // When the assertion wraps a member, keep it a method call so the
-            // receiver stays the `this` value and a dependency of the call.
-            oxc::Expression::TSNonNullExpression(_) => {
-                let mut inner = &call.callee;
-                while let oxc::Expression::TSNonNullExpression(t) = inner {
-                    inner = &t.expression;
-                }
-                if let Some(member) = inner.as_member_expression() {
-                    if expr_contains_optional(inner) {
-                        let (obj, value) = lower_optional_member_expression_impl(
-                            builder,
-                            member,
-                            Some(alternate),
-                        )?;
-                        callee_info =
-                            Some(CalleeInfo::MethodCall { receiver: obj, property: value });
-                    } else {
-                        let lowered = lower_member_expression(builder, member)?;
-                        let property_place = lower_value_to_temporary(builder, lowered.value)?;
-                        callee_info = Some(CalleeInfo::MethodCall {
-                            receiver: lowered.object,
-                            property: property_place,
-                        });
-                    }
-                } else {
-                    let value = lower_chain_subexpr(builder, &call.callee)?;
-                    let callee_place = lower_value_to_temporary(builder, value)?;
-                    callee_info = Some(CalleeInfo::CallExpression { callee: callee_place });
-                }
+            _ if matches!(&call.callee, oxc::Expression::TSNonNullExpression(_)) => {
+                let value = lower_chain_subexpr(builder, &call.callee)?;
+                let callee_place = lower_value_to_temporary(builder, value)?;
+                callee_info = Some(CalleeInfo::CallExpression { callee: callee_place });
             }
-            other => {
-                let callee_place = lower_expression_to_temporary(builder, other)?;
+            _ => {
+                let callee_place = lower_expression_to_temporary(builder, &call.callee)?;
                 callee_info = Some(CalleeInfo::CallExpression { callee: callee_place });
             }
         }
@@ -4517,7 +4512,10 @@ fn lower_expression<'a>(
         }
         oxc::Expression::CallExpression(call) => {
             let span = Some(call.span);
-            if let Some(member) = call.callee.as_member_expression() {
+            // Unlike the TS implementation, unwrap transparent `ParenthesizedExpression`
+            // and `TSNonNullExpression` wrappers on method callees so `(obj.m)(x)` and
+            // `obj.m!(x)` lower to `MethodCall` and preserve receiver dependencies.
+            if let Some(member) = unwrap_method_callee(&call.callee).as_member_expression() {
                 let lowered = lower_member_expression(builder, member)?;
                 let property = lower_value_to_temporary(builder, lowered.value)?;
                 let args = lower_arguments(builder, &call.arguments)?;
