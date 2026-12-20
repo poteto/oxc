@@ -31,7 +31,8 @@ use crate::{
         environment::Environment,
         is_jsx_type, is_primitive_type, is_ref_or_ref_value,
         object_shape::{
-            BUILT_IN_ARRAY_ID, BUILT_IN_MAP_ID, BUILT_IN_SET_ID, FunctionSignature, HookKind,
+            BUILT_IN_ARRAY_ID, BUILT_IN_MAP_ID, BUILT_IN_REGEXP_ID, BUILT_IN_SET_ID,
+            FunctionSignature, HookKind,
         },
         type_config::{
             AliasingEffectConfig, AliasingSignatureConfig, ApplyArgConfig, ValueKind, ValueReason,
@@ -2283,7 +2284,20 @@ fn compute_signature_for_instruction<'a>(
                     None
                 }
             };
-            effects.push(AliasingEffect::Mutate { value: *object, reason: mutation_reason });
+            // Unlike the TS implementation, treat property writes on RegExp
+            // literals (for example resetting `digits.lastIndex = 0` in an event
+            // handler or effect) as conditional mutations so they do not trigger
+            // false `react/immutability` diagnostics when stateful regex literals
+            // are typed as `ValueKind::Mutable`.
+            let is_regexp = matches!(
+                &env.types[env.identifiers[object.identifier].type_],
+                Type::Object { shape_id: Some(id) } if *id == BUILT_IN_REGEXP_ID
+            );
+            if is_regexp {
+                effects.push(AliasingEffect::MutateConditionally { value: *object });
+            } else {
+                effects.push(AliasingEffect::Mutate { value: *object, reason: mutation_reason });
+            }
             effects.push(AliasingEffect::Capture { from: *store_value, into: *object });
             effects.push(AliasingEffect::Create {
                 into: *lvalue,
@@ -2292,7 +2306,15 @@ fn compute_signature_for_instruction<'a>(
             });
         }
         InstructionValue::ComputedStore { object, value: store_value, .. } => {
-            effects.push(AliasingEffect::Mutate { value: *object, reason: None });
+            let is_regexp = matches!(
+                &env.types[env.identifiers[object.identifier].type_],
+                Type::Object { shape_id: Some(id) } if *id == BUILT_IN_REGEXP_ID
+            );
+            if is_regexp {
+                effects.push(AliasingEffect::MutateConditionally { value: *object });
+            } else {
+                effects.push(AliasingEffect::Mutate { value: *object, reason: None });
+            }
             effects.push(AliasingEffect::Capture { from: *store_value, into: *object });
             effects.push(AliasingEffect::Create {
                 into: *lvalue,
@@ -2538,6 +2560,21 @@ fn compute_signature_for_instruction<'a>(
                 reason: ValueReason::Other,
             });
         }
+        InstructionValue::RegExpLiteral { flags, .. } => {
+            // Unlike the TS implementation, RegExp literals with stateful flags
+            // (`g` or `y`) mutate `.lastIndex` on `.test()` / `.exec()` and must
+            // not be typed as immutable primitives or cached once across renders.
+            let value_kind = if flags.as_str().contains(['g', 'y']) {
+                ValueKind::Mutable
+            } else {
+                ValueKind::Primitive
+            };
+            effects.push(AliasingEffect::Create {
+                into: *lvalue,
+                value: value_kind,
+                reason: ValueReason::Other,
+            });
+        }
         // All primitive-creating instructions
         InstructionValue::BinaryExpression { .. }
         | InstructionValue::Debugger { .. }
@@ -2545,7 +2582,6 @@ fn compute_signature_for_instruction<'a>(
         | InstructionValue::JSXText { .. }
         | InstructionValue::MetaProperty { .. }
         | InstructionValue::Primitive { .. }
-        | InstructionValue::RegExpLiteral { .. }
         | InstructionValue::TemplateLiteral { .. }
         | InstructionValue::UnaryExpression { .. } => {
             effects.push(AliasingEffect::Create {

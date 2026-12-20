@@ -30,8 +30,8 @@ use crate::{
         environment::{Environment, is_hook_name},
         object_shape::{
             BUILT_IN_ARRAY_ID, BUILT_IN_FUNCTION_ID, BUILT_IN_JSX_ID, BUILT_IN_MIXED_READONLY_ID,
-            BUILT_IN_OBJECT_ID, BUILT_IN_PROPS_ID, BUILT_IN_REF_VALUE_ID, BUILT_IN_SET_STATE_ID,
-            BUILT_IN_USE_REF_ID, ShapeRegistry,
+            BUILT_IN_OBJECT_ID, BUILT_IN_PROPS_ID, BUILT_IN_REF_VALUE_ID, BUILT_IN_REGEXP_ID,
+            BUILT_IN_SET_STATE_ID, BUILT_IN_USE_REF_ID, ShapeRegistry,
         },
     },
     react_compiler_ssa::enter_ssa::placeholder_function,
@@ -619,6 +619,13 @@ fn generate_instruction_types<'a>(
             unifier.unify(left, Type::Object { shape_id: Some(BUILT_IN_ARRAY_ID) }, shapes)?;
         }
 
+        // Unlike the TS implementation, give RegExp literals a dedicated built-in
+        // object shape so property writes on them (such as `re.lastIndex = 0`)
+        // are recognized during mutation/aliasing effect inference.
+        InstructionValue::RegExpLiteral { .. } => {
+            unifier.unify(left, Type::Object { shape_id: Some(BUILT_IN_REGEXP_ID) }, shapes)?;
+        }
+
         InstructionValue::PropertyLoad { object, property, .. } => {
             let object_type = get_type(object.identifier, identifiers);
             let object_name = get_name(names, object.identifier);
@@ -839,7 +846,6 @@ fn generate_instruction_types<'a>(
         }
 
         InstructionValue::DeclareLocal { .. }
-        | InstructionValue::RegExpLiteral { .. }
         | InstructionValue::MetaProperty { .. }
         | InstructionValue::ComputedStore { .. }
         | InstructionValue::Await { .. }

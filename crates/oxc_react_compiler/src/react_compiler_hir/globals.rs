@@ -1025,6 +1025,10 @@ const BUILTIN_SHAPE_DEFS: &[ShapeDef] = &[
             ),
         ],
     },
+    // Unlike the TS implementation, give RegExp literals their own built-in
+    // shape so property writes like `re.lastIndex = 0` can be distinguished
+    // from mutations on props or other local objects.
+    ShapeDef { id: BUILT_IN_REGEXP_ID, props: &[] },
     // BuiltInObject: has toString() returning Primitive (matches TS BuiltInObjectId shape)
     ShapeDef {
         id: BUILT_IN_OBJECT_ID,

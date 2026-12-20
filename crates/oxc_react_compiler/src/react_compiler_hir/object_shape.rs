@@ -32,6 +32,7 @@ pub const BUILT_IN_SET_ID: Ident<'static> = static_ident!("BuiltInSet");
 pub const BUILT_IN_MAP_ID: Ident<'static> = static_ident!("BuiltInMap");
 pub const BUILT_IN_WEAK_SET_ID: Ident<'static> = static_ident!("BuiltInWeakSet");
 pub const BUILT_IN_WEAK_MAP_ID: Ident<'static> = static_ident!("BuiltInWeakMap");
+pub const BUILT_IN_REGEXP_ID: Ident<'static> = static_ident!("BuiltInRegExp");
 pub const BUILT_IN_FUNCTION_ID: Ident<'static> = static_ident!("BuiltInFunction");
 pub const BUILT_IN_JSX_ID: Ident<'static> = static_ident!("BuiltInJsx");
 pub const BUILT_IN_OBJECT_ID: Ident<'static> = static_ident!("BuiltInObject");
