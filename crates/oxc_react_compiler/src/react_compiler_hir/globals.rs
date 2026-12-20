@@ -1855,6 +1855,17 @@ const COLLECTION_CTORS: &[(&str, Ident<'static>)] = &[
     ("WeakSet", BUILT_IN_WEAK_SET_ID),
 ];
 
+/// Web Observer constructors whose callback is retained for later delivery
+/// rather than invoked synchronously during construction.
+/// Ports upstream React #37764, #37895, #37996 (`Globals.ts`).
+const WEB_OBSERVER_CONSTRUCTORS: &[(&str, &[Effect])] = &[
+    ("IntersectionObserver", &[Effect::Freeze, Effect::Read]),
+    ("ResizeObserver", &[Effect::Freeze]),
+    ("MutationObserver", &[Effect::Freeze]),
+    ("PerformanceObserver", &[Effect::Freeze]),
+    ("ReportingObserver", &[Effect::Freeze, Effect::Read]),
+];
+
 /// Build typed globals and return them as a list for use as globalThis/global properties.
 #[cold]
 #[inline(never)]
@@ -1939,6 +1950,23 @@ fn build_typed_globals(
         );
         typed_globals.push((Ident::from(*name), ctor.clone()));
         globals.insert(Ident::from(*name), ctor);
+    }
+
+    // Web Observer constructors
+    for (name, positional_params) in WEB_OBSERVER_CONSTRUCTORS {
+        let constructor = add_method(
+            shapes,
+            &MethodDef {
+                positional_params,
+                return_type: TypeDef::Poly,
+                return_value_kind: ValueKind::Mutable,
+                ..MethodDef::DEFAULT
+            },
+            None,
+            true,
+        );
+        typed_globals.push((Ident::from(*name), constructor.clone()));
+        globals.insert(Ident::from(*name), constructor);
     }
 
     // React global object — reuses the same REACT_APIS types (matching TS behavior
