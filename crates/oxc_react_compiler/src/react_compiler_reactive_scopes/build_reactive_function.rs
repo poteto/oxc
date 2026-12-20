@@ -257,7 +257,12 @@ impl<'a, 'h> Context<'a, 'h> {
                 };
                 return Ok((target.block(), kind));
             }
-            has_preceding_loop = has_preceding_loop || target.is_loop();
+            // Ported from upstream facebook/react#38546 (`1b7f0e2940`): an enclosing
+            // `switch` also captures unlabeled `break`, so breaking to an outer loop
+            // across a `switch` must stay labeled.
+            has_preceding_loop = has_preceding_loop
+                || target.is_loop()
+                || matches!(target, ControlFlowTarget::Switch { .. });
         }
         Err(diagnostics::expected_break_target(block.index()))
     }
@@ -456,8 +461,11 @@ impl<'a, 'b, 'h> Driver<'a, 'b, 'h> {
                         } else {
                             None
                         };
-                    if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "switch")?);
+                    // Schedule the switch even when its fallthrough is unreachable so
+                    // `get_break_target` still sees the enclosing `switch`
+                    // (upstream facebook/react#38546, `1b7f0e2940`).
+                    if !self.cx.is_scheduled(*fallthrough) {
+                        schedule_ids.push(self.cx.schedule(*fallthrough, "switch")?);
                     }
 
                     // TS processes cases in reverse order, then reverses the result.
