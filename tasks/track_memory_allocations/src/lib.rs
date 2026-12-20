@@ -8,6 +8,7 @@ use oxc_allocator::Allocator;
 use oxc_formatter::{JsFormatOptions, format_program, parse_for_format};
 use oxc_minifier::{CompressOptions, MangleOptions, Minifier, MinifierOptions};
 use oxc_parser::{ParseOptions, Source};
+use oxc_react_compiler::{PluginOptions, compile};
 use oxc_semantic::SemanticBuilder;
 use oxc_tasks_common::{TestFile, TestFiles, project_root};
 use oxc_transformer::{TransformOptions, Transformer};
@@ -313,6 +314,7 @@ pub fn run() -> Result<(), io::Error> {
     let mut transformer_entries = Vec::new();
     let mut minifier_entries = Vec::new();
     let mut formatter_entries = Vec::new();
+    let mut react_compiler_entries = Vec::new();
 
     let mut allocator = Allocator::default();
 
@@ -355,6 +357,15 @@ pub fn run() -> Result<(), io::Error> {
             .print()
             .unwrap()
             .into_code();
+
+        // React Compiler runs on a freshly-parsed AST, before any other transform
+        allocator.reset();
+        let source = Source::from_str(&file.source_text, file.source_type, &allocator);
+        let parsed = source.parse_with_options(parse_options);
+        assert!(parsed.diagnostics.is_empty());
+        let semantic =
+            SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+        let _ = compile(&parsed.program, &semantic, &allocator, PluginOptions::default());
     }
 
     for file in files.files() {
@@ -423,6 +434,22 @@ pub fn run() -> Result<(), io::Error> {
         });
 
         formatter_entries.push((file, formatter_stats));
+
+        // React Compiler runs on a freshly-parsed AST, before any other transform
+        allocator.reset();
+        HEAP.reset();
+
+        let source = Source::from_str(&file.source_text, file.source_type, &allocator);
+        let parsed = source.parse_with_options(parse_options);
+        assert!(parsed.diagnostics.is_empty());
+        let semantic =
+            SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+
+        let ((), react_compiler_stats) = record_stats_in(&allocator, || {
+            let _ = compile(&parsed.program, &semantic, &allocator, PluginOptions::default());
+        });
+
+        react_compiler_entries.push((file, react_compiler_stats));
     }
 
     write_snapshot("tasks/track_memory_allocations/allocs_parser.yaml", &parser_entries)?;
@@ -430,6 +457,10 @@ pub fn run() -> Result<(), io::Error> {
     write_snapshot("tasks/track_memory_allocations/allocs_transformer.yaml", &transformer_entries)?;
     write_snapshot("tasks/track_memory_allocations/allocs_minifier.yaml", &minifier_entries)?;
     write_snapshot("tasks/track_memory_allocations/allocs_formatter.yaml", &formatter_entries)?;
+    write_snapshot(
+        "tasks/track_memory_allocations/allocs_react_compiler.yaml",
+        &react_compiler_entries,
+    )?;
 
     Ok(())
 }

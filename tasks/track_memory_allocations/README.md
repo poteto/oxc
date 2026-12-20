@@ -35,7 +35,7 @@ arena growth during that rule rather than the cumulative arena size.
 
 ## Metrics
 
-Recorded per file and per stage (parser, semantic, transformer, minifier, formatter):
+Recorded per file and per stage (parser, semantic, transformer, minifier, formatter, react compiler):
 
 - `file size` - size of the source text
 - `sys allocs` / `sys reallocs` / `sys deallocs` - system allocator activity during the stage
