@@ -95,6 +95,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
     template: &CompiledEnvironmentTemplate<'_>,
     context: &mut ProgramContext<'a>,
     workspace: &mut CompilerWorkspace,
+    is_symbol_shadowed: bool,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
     let guard = ScratchResetGuard(workspace);
     let (scratch, env_buffers) = guard.0.split_parts();
@@ -108,6 +109,7 @@ pub fn compile_fn<'a, const EMIT: bool>(
         context,
         scratch,
         env_buffers,
+        is_symbol_shadowed,
     )
 }
 
@@ -122,6 +124,7 @@ fn compile_fn_in_scratch<'a: 'ir, 'tpl: 'ir, 'ir, const EMIT: bool>(
     context: &mut ProgramContext<'a>,
     scratch: &'ir Allocator,
     env_buffers: &mut EnvironmentBuffers,
+    is_symbol_shadowed: bool,
 ) -> Result<FunctionCompile<'a>, Diagnostics> {
     let mut env = Environment::from_template_and_buffers(scratch, template, env_buffers);
     env.fn_type = fn_type;
@@ -134,6 +137,7 @@ fn compile_fn_in_scratch<'a: 'ir, 'tpl: 'ir, 'ir, const EMIT: bool>(
     env.instrument_gating_name = context.instrument_gating_name;
     env.hook_guard_name = context.hook_guard_name;
     env.memo_cache_name = context.memo_cache_name;
+    env.is_symbol_shadowed = is_symbol_shadowed;
     if EMIT {
         env.set_uid_table(context.take_uid_table());
     }

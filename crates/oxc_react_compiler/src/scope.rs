@@ -608,6 +608,46 @@ impl<'s> ScopeResolver<'s> {
         self.scoping().find_binding(scope_id, name.into())
     }
 
+    /// Whether `name` has a runtime value binding in `scope_id` or any ancestor
+    /// scope (ignoring TypeScript type-only bindings like `type Symbol = ...`).
+    pub fn is_global_shadowed_in_ancestors(&self, scope_id: ScopeId, name: &str) -> bool {
+        let scoping = self.scoping();
+        self.ancestors(scope_id).any(|ancestor_id| {
+            scoping
+                .get_binding(ancestor_id, name.into())
+                .is_some_and(|symbol_id| !self.is_type_only_binding(symbol_id))
+        })
+    }
+
+    /// Whether a reference to the global `name` in the compiled output of the
+    /// function at `scope_id` could resolve to a local declaration instead. This
+    /// includes declarations in nested scopes, since inlining (e.g. of `useMemo`
+    /// callbacks) can move them into the function body.
+    ///
+    /// Ported from upstream facebook/react#38549 (`ce9bb34383`).
+    pub fn is_global_shadowed(&self, scope_id: ScopeId, name: &str) -> bool {
+        if self.is_global_shadowed_in_ancestors(scope_id, name) {
+            return true;
+        }
+        if self.scoping().scopes_len() <= 2 {
+            return false;
+        }
+        let scoping = self.scoping();
+        let child_scopes = self.child_scopes();
+        let mut stack: SmallVec<[ScopeId; 16]> = SmallVec::new();
+        stack.extend_from_slice(child_scopes.direct_children(scope_id));
+        while let Some(descendant_id) = stack.pop() {
+            if scoping
+                .get_binding(descendant_id, name.into())
+                .is_some_and(|symbol_id| !self.is_type_only_binding(symbol_id))
+            {
+                return true;
+            }
+            stack.extend_from_slice(child_scopes.direct_children(descendant_id));
+        }
+        false
+    }
+
     /// Look up a binding by name while preserving the separate parameter and
     /// function-body environments used at runtime. Oxc stores both environments
     /// in one function scope after semantic traversal, so a body declaration must

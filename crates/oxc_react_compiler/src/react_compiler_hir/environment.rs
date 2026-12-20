@@ -284,6 +284,11 @@ pub struct Environment<'a> {
     pub hook_guard_name: Option<Ident<'a>>,
     pub memo_cache_name: Option<Ident<'a>>,
 
+    // Whether the global `Symbol` is shadowed in this function's scope or any
+    // enclosing/nested scope, requiring `globalThis.Symbol.for(...)` for
+    // compiler sentinel checks (upstream facebook/react#38549, `ce9bb34383`).
+    pub is_symbol_shadowed: bool,
+
     // Renames from lowering (collision suffixes like `name_0`), recorded per
     // resolved reference so codegen can rename identifiers inside preserved TS
     // type annotations by reference identity.
@@ -483,6 +488,7 @@ impl<'a> Environment<'a> {
             instrument_gating_name: None,
             hook_guard_name: None,
             memo_cache_name: None,
+            is_symbol_shadowed: false,
             renames: FxHashMap::default(),
             hoisted_identifiers: take(&mut buffers.hoisted_identifiers),
             promoted_declarations: take(&mut buffers.promoted_declarations),

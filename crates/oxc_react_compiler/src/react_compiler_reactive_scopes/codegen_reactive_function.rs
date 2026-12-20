@@ -992,15 +992,28 @@ fn ox_reemit_ts_enum_declaration<'a>(
     cloned
 }
 
-/// Build `Symbol.for("<name>")`.
+/// Build `Symbol.for("<name>")`, or `globalThis.Symbol.for("<name>")` when
+/// `Symbol` is shadowed in scope (upstream facebook/react#38549, `ce9bb34383`).
 fn ox_symbol_for<'a>(
     ast: &oxc_ast::builder::AstBuilder<'a>,
+    is_symbol_shadowed: bool,
     name: &'static str,
 ) -> oxc::Expression<'a> {
+    let symbol = if is_symbol_shadowed {
+        oxc::Expression::from(oxc_ast::ast::MemberExpression::new_static_member_expression(
+            SPAN,
+            oxc_ast::ast::Expression::new_identifier(SPAN, "globalThis", ast),
+            oxc_ast::ast::IdentifierName::new(SPAN, "Symbol", ast),
+            false,
+            ast,
+        ))
+    } else {
+        oxc_ast::ast::Expression::new_identifier(SPAN, "Symbol", ast)
+    };
     let callee =
         oxc::Expression::from(oxc_ast::ast::MemberExpression::new_static_member_expression(
             SPAN,
-            oxc_ast::ast::Expression::new_identifier(SPAN, "Symbol", ast),
+            symbol,
             oxc_ast::ast::IdentifierName::new(SPAN, "for", ast),
             false,
             ast,
@@ -1484,7 +1497,7 @@ fn ox_codegen_reactive_scope<'a: 'ir, 'ir>(
             SPAN,
             ox_cache_index(&cx.ast, cache_name, first_idx),
             oxc::BinaryOperator::StrictEquality,
-            ox_symbol_for(&cx.ast, MEMO_CACHE_SENTINEL),
+            ox_symbol_for(&cx.ast, cx.env.is_symbol_shadowed, MEMO_CACHE_SENTINEL),
             &cx.ast,
         )
     } else {
@@ -1563,7 +1576,7 @@ fn ox_codegen_reactive_scope<'a: 'ir, 'ir>(
             SPAN,
             oxc_ast::ast::Expression::new_identifier(SPAN, name, &cx.ast),
             oxc::BinaryOperator::StrictInequality,
-            ox_symbol_for(&cx.ast, EARLY_RETURN_SENTINEL),
+            ox_symbol_for(&cx.ast, cx.env.is_symbol_shadowed, EARLY_RETURN_SENTINEL),
             &cx.ast,
         );
         let return_stmt = oxc_ast::ast::Statement::new_return_statement(
