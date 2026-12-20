@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::smallvec;
+use smallvec::{SmallVec, smallvec};
 
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_index::IndexSlice;
@@ -368,6 +368,14 @@ fn merge_context_values(target: &mut ContextValues, source: &ContextValues) {
     }
 }
 
+fn sorted_identifier_ids(ids: &FxHashSet<IdentifierId>) -> SmallVec<[IdentifierId; 4]> {
+    let mut sorted: SmallVec<[IdentifierId; 4]> = ids.iter().copied().collect();
+    if sorted.len() > 1 {
+        sorted.sort_unstable();
+    }
+    sorted
+}
+
 fn connect_context_value(
     context_values: &ContextValues,
     context_identifier: IdentifierId,
@@ -413,9 +421,9 @@ fn find_reassignment_for_operand(
             });
         }
         sources.captured_contexts.get(&identifier).and_then(|contexts| {
-            contexts.iter().find_map(|&context_identifier| {
+            sorted_identifier_ids(contexts).into_iter().find_map(|context_identifier| {
                 if let Some(values) = context_values.get(&context_identifier) {
-                    values.iter().find_map(|&value| {
+                    sorted_identifier_ids(values).into_iter().find_map(|value| {
                         visit_value(value, context_values, context_block, sources, visited)
                     })
                 } else {
@@ -433,9 +441,9 @@ fn find_reassignment_for_operand(
         correlated_values,
     };
     if let Some(values) = context_values.get(&identifier) {
-        values
-            .iter()
-            .find_map(|&value| visit_value(value, context_values, None, &sources, &mut visited))
+        sorted_identifier_ids(values)
+            .into_iter()
+            .find_map(|value| visit_value(value, context_values, None, &sources, &mut visited))
     } else {
         visit_value(identifier, context_values, None, &sources, &mut visited)
     }
@@ -464,7 +472,9 @@ fn propagate_correlated_values(
     correlated_values: &mut CorrelatedValues,
     propagation_edges: &FxHashMap<IdentifierId, Vec<IdentifierId>>,
 ) {
-    let mut pending: VecDeque<IdentifierId> = correlated_values.keys().copied().collect();
+    let mut initial_keys: Vec<IdentifierId> = correlated_values.keys().copied().collect();
+    initial_keys.sort_unstable();
+    let mut pending: VecDeque<IdentifierId> = initial_keys.into();
     while let Some(identifier) = pending.pop_front() {
         let Some(sources) = correlated_values.get(&identifier).cloned() else { continue };
         let Some(targets) = propagation_edges.get(&identifier) else { continue };
@@ -540,14 +550,14 @@ fn correlated_context_values_at_block_entry(
             sources
                 .entry(context_identifier)
                 .or_default()
-                .extend(values.iter().map(|&value| (None, value)));
+                .extend(sorted_identifier_ids(values).into_iter().map(|value| (None, value)));
         }
     }
     for predecessor in &block.preds {
         if let Some(predecessor_values) = values_by_block.get(predecessor) {
             for (&context_identifier, values) in predecessor_values {
                 let context_sources = sources.entry(context_identifier).or_default();
-                for &value in values {
+                for value in sorted_identifier_ids(values) {
                     let source = (Some(*predecessor), value);
                     if !context_sources.contains(&source) {
                         context_sources.push(source);
@@ -1004,22 +1014,23 @@ fn get_context_reassignment(
     loop {
         let mut added_seed = false;
         for (callback_identifiers, result_identifiers, call_context_values) in &no_alias_calls {
-            let reassignment_place = callback_identifiers.iter().find_map(|id| {
-                returning_functions.get(id).copied().or_else(|| {
-                    returned_captured_contexts.get(id).and_then(|contexts| {
-                        contexts.iter().find_map(|context| {
-                            find_reassignment_for_operand(
-                                *context,
-                                call_context_values,
-                                &context_values_by_block,
-                                &reassigning_functions,
-                                &captured_contexts,
-                                &correlated_values,
-                            )
+            let reassignment_place =
+                sorted_identifier_ids(callback_identifiers).into_iter().find_map(|id| {
+                    returning_functions.get(&id).copied().or_else(|| {
+                        returned_captured_contexts.get(&id).and_then(|contexts| {
+                            sorted_identifier_ids(contexts).into_iter().find_map(|context| {
+                                find_reassignment_for_operand(
+                                    context,
+                                    call_context_values,
+                                    &context_values_by_block,
+                                    &reassigning_functions,
+                                    &captured_contexts,
+                                    &correlated_values,
+                                )
+                            })
                         })
                     })
-                })
-            });
+                });
             if let Some(reassignment_place) = reassignment_place {
                 for &result_identifier in result_identifiers {
                     if !reassigning_functions.contains_key(&result_identifier) {
@@ -1138,7 +1149,7 @@ fn get_context_reassignment(
             // An async continuation observes the live binding when execution
             // yields, not every intermediate store in the current synchronous job.
             if let Some(observation) = async_callables.pending_before.get(&instruction_id) {
-                for &context in &observation.deferred_captures {
+                for context in sorted_identifier_ids(&observation.deferred_captures) {
                     if let Some(reassignment_place) = find_reassignment_for_operand(
                         context,
                         &observation.context_values,
@@ -1163,7 +1174,7 @@ fn get_context_reassignment(
                         );
                         return ReassignmentResult::default();
                     }
-                    for &context in &invocation.eager_captures {
+                    for context in sorted_identifier_ids(&invocation.eager_captures) {
                         if let Some(reassignment_place) = find_reassignment_for_operand(
                             context,
                             &invocation.context_values,
@@ -1188,7 +1199,7 @@ fn get_context_reassignment(
 
         // Leaving the function also allows pending async continuations to resume.
         if let Some(observation) = async_callables.pending_at_exit.get(&block_id) {
-            for &context in &observation.deferred_captures {
+            for context in sorted_identifier_ids(&observation.deferred_captures) {
                 if let Some(reassignment_place) = find_reassignment_for_operand(
                     context,
                     &observation.context_values,
