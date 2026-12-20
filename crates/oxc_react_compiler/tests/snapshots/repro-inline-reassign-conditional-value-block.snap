@@ -1,0 +1,63 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/repro-inline-reassign-conditional-value-block.jsx
+---
+import { c as _c } from "react/compiler-runtime";
+// @compilationMode:"infer"
+const join = (...x) => x.join("|");
+function Component(t0) {
+	const $ = _c(9);
+	let { a, b } = t0;
+	let last = null;
+	const t3 = b;
+	let t1;
+	if ($[0] !== a || $[1] !== t3) {
+		t1 = a ? (b = b - 1, join(last = "done", b)) : "none";
+		$[0] = a;
+		$[1] = t3;
+		$[2] = t1;
+		$[3] = last;
+		$[4] = b;
+	} else {
+		t1 = $[2];
+		last = $[3];
+		b = $[4];
+	}
+	const label = t1;
+	let t2;
+	if ($[5] !== b || $[6] !== label || $[7] !== last) {
+		t2 = <div>{label} {last} {b}</div>;
+		$[5] = b;
+		$[6] = label;
+		$[7] = last;
+		$[8] = t2;
+	} else {
+		t2 = $[8];
+	}
+	return t2;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		a: 1,
+		b: 2
+	}],
+	sequentialRenders: [
+		{
+			a: 1,
+			b: 2
+		},
+		{
+			a: 1,
+			b: 2
+		},
+		{
+			a: 1,
+			b: 5
+		},
+		{
+			a: 0,
+			b: 5
+		}
+	]
+};

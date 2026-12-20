@@ -1,0 +1,78 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/repro-scope-decl-unconsumed-temp-load.js
+---
+import { c as _c } from "react/compiler-runtime";
+function Component(t0) {
+	const $ = _c(8);
+	let copy;
+	let d;
+	let flag;
+	let rest;
+	if ($[0] !== t0) {
+		const { d: t1, flag: t2, ...t3 } = t0;
+		flag = t2;
+		rest = t3;
+		d = t1;
+		copy = [d, rest];
+		d = copy.length;
+		$[0] = t0;
+		$[1] = copy;
+		$[2] = d;
+		$[3] = flag;
+		$[4] = rest;
+	} else {
+		copy = $[1];
+		d = $[2];
+		flag = $[3];
+		rest = $[4];
+	}
+	if (flag) {
+		throw () => copy;
+	}
+	const readD = () => {
+		d;
+	};
+	readD();
+	const t1 = String(flag);
+	let t2;
+	if ($[5] !== rest || $[6] !== t1) {
+		t2 = <span {...rest}>{t1}</span>;
+		$[5] = rest;
+		$[6] = t1;
+		$[7] = t2;
+	} else {
+		t2 = $[7];
+	}
+	return t2;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		d: 1,
+		flag: false,
+		id: "x"
+	}],
+	sequentialRenders: [
+		{
+			d: 1,
+			flag: false,
+			id: "x"
+		},
+		{
+			d: 1,
+			flag: false,
+			id: "x"
+		},
+		{
+			d: 2,
+			flag: false,
+			id: "y"
+		},
+		{
+			d: 1,
+			flag: false,
+			id: "x"
+		}
+	]
+};

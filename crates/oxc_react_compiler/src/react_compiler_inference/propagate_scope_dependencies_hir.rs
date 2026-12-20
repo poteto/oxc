@@ -269,17 +269,62 @@ fn find_temporaries_used_outside_declaring_scope(
 // collectTemporariesSidemap
 // =============================================================================
 
+/// Collect every `IdentifierId` that is actually consumed as an operand of an
+/// instruction, phi, or terminal (recursing into nested functions).
+///
+/// Unlike the TS implementation, `collect_temporaries_sidemap_impl` skips
+/// deferring unconsumed `LoadLocal` / `LoadContext` / `PropertyLoad` lvalues
+/// into `temporaries`; otherwise `handle_instruction` returns early assuming
+/// a downstream consumer will call `visit_operand`, so `visit_dependency` is
+/// never invoked and the source binding is omitted from `scope.declarations`.
+fn collect_consumed_identifiers(func: &HirFunction, env: &Environment) -> DenseBitSet {
+    let mut consumed = DenseBitSet::with_capacity(env.identifiers.len());
+    collect_consumed_identifiers_impl(func, env, &mut consumed);
+    consumed
+}
+
+fn collect_consumed_identifiers_impl(
+    func: &HirFunction,
+    env: &Environment,
+    consumed: &mut DenseBitSet,
+) {
+    for block in func.body.blocks.values() {
+        for phi in &block.phis {
+            for operand in phi.operands.values() {
+                consumed.insert(operand.identifier.index());
+            }
+        }
+        for &instr_id in &block.instructions {
+            let instr = &func.instructions[instr_id.index()];
+            for op in visitors::each_instruction_operand(instr, env) {
+                consumed.insert(op.identifier.index());
+            }
+            if let InstructionValue::FunctionExpression { lowered_func, .. }
+            | InstructionValue::ObjectMethod { lowered_func, .. } = &instr.value
+            {
+                let inner_func = &env.functions[lowered_func.func];
+                collect_consumed_identifiers_impl(inner_func, env, consumed);
+            }
+        }
+        for op in visitors::each_terminal_operand(&block.terminal) {
+            consumed.insert(op.identifier.index());
+        }
+    }
+}
+
 /// Corresponds to TS `collectTemporariesSidemap`.
 fn collect_temporaries_sidemap<'a>(
     func: &HirFunction<'a>,
     env: &Environment<'a>,
     used_outside_declaring_scope: &DenseBitSet,
 ) -> TemporariesMap<'a> {
+    let consumed = collect_consumed_identifiers(func, env);
     let mut temporaries = IndexVec::from_vec((0..env.identifiers.len()).map(|_| None).collect());
     collect_temporaries_sidemap_impl(
         func,
         env,
         used_outside_declaring_scope,
+        &consumed,
         &mut temporaries,
         None,
     );
@@ -316,6 +361,7 @@ fn collect_temporaries_sidemap_impl<'a>(
     func: &HirFunction<'a>,
     env: &Environment<'a>,
     used_outside_declaring_scope: &DenseBitSet,
+    consumed: &DenseBitSet,
     temporaries: &mut TemporariesMap<'a>,
     inner_fn_context: Option<EvaluationOrder>,
 ) {
@@ -326,6 +372,7 @@ fn collect_temporaries_sidemap_impl<'a>(
                 if let Some(outer_id) = inner_fn_context { outer_id } else { instr.id };
             let lvalue_decl_id = env.identifiers[instr.lvalue.identifier].declaration_id;
             let used_outside = used_outside_declaring_scope.contains(lvalue_decl_id.index());
+            let is_consumed = consumed.contains(instr.lvalue.identifier.index());
 
             match &instr.value {
                 InstructionValue::PropertyLoad {
@@ -334,7 +381,7 @@ fn collect_temporaries_sidemap_impl<'a>(
                     computed,
                     property_span,
                     span,
-                } if !used_outside => {
+                } if !used_outside && is_consumed => {
                     if inner_fn_context.is_none() || temporaries[object.identifier].is_some() {
                         let prop = get_property(
                             object,
@@ -354,7 +401,8 @@ fn collect_temporaries_sidemap_impl<'a>(
                 InstructionValue::LoadLocal { place, span, .. }
                     if env.identifiers[instr.lvalue.identifier].name.is_none()
                         && env.identifiers[place.identifier].name.is_some()
-                        && !used_outside =>
+                        && !used_outside
+                        && is_consumed =>
                 {
                     if inner_fn_context.is_none()
                         || func.context.iter().any(|ctx| ctx.identifier == place.identifier)
@@ -367,11 +415,16 @@ fn collect_temporaries_sidemap_impl<'a>(
                         });
                     }
                 }
-                value @ InstructionValue::LoadContext { place, span, .. }
-                    if is_load_context_mutable(value, instr_eval_order, env)
-                        && env.identifiers[instr.lvalue.identifier].name.is_none()
-                        && env.identifiers[place.identifier].name.is_some()
-                        && !used_outside =>
+                value @ InstructionValue::LoadContext {
+                    place,
+                    is_compound_assignment_result,
+                    span,
+                    ..
+                } if is_load_context_mutable(value, instr_eval_order, env)
+                    && env.identifiers[instr.lvalue.identifier].name.is_none()
+                    && env.identifiers[place.identifier].name.is_some()
+                    && !used_outside
+                    && (is_consumed || *is_compound_assignment_result) =>
                 {
                     if inner_fn_context.is_none()
                         || func.context.iter().any(|ctx| ctx.identifier == place.identifier)
@@ -392,6 +445,7 @@ fn collect_temporaries_sidemap_impl<'a>(
                         inner_func,
                         env,
                         used_outside_declaring_scope,
+                        consumed,
                         temporaries,
                         Some(ctx),
                     );
@@ -1941,11 +1995,14 @@ impl<'a, 'e> DependencyCollectionContext<'a, 'e> {
         self.visit_dependency(dep, env);
     }
 
-    fn visit_dependency(&mut self, dep: ReactiveScopeDependency<'a>, env: &mut Environment<'a>) {
-        let ident = &env.identifiers[dep.identifier];
-        let decl_id = ident.declaration_id;
-
-        // Record scope declarations for values used outside their declaring scope
+    /// Record scope declarations for a binding declared inside one or more
+    /// reactive scopes when it is referenced or reassigned outside them.
+    fn record_scope_declarations(
+        &mut self,
+        identifier_id: IdentifierId,
+        env: &mut Environment<'a>,
+    ) {
+        let decl_id = env.identifiers[identifier_id].declaration_id;
         if let Some(original_decl) = &self.declarations[decl_id]
             && !original_decl.scope_stack.is_empty()
         {
@@ -1961,14 +2018,19 @@ impl<'a, 'e> DependencyCollectionContext<'a, 'e> {
                     if !already_declared {
                         let orig_scope_id = *orig_scope_stack.last().unwrap();
                         let new_decl = ReactiveScopeDeclaration {
-                            identifier: dep.identifier,
+                            identifier: identifier_id,
                             scope: orig_scope_id,
                         };
-                        env.scopes[scope_id].declarations.push((dep.identifier, new_decl));
+                        env.scopes[scope_id].declarations.push((identifier_id, new_decl));
                     }
                 }
             }
         }
+    }
+
+    fn visit_dependency(&mut self, dep: ReactiveScopeDependency<'a>, env: &mut Environment<'a>) {
+        // Record scope declarations for values used outside their declaring scope
+        self.record_scope_declarations(dep.identifier, env);
 
         // Handle ref.current access
         let dep = if is_use_ref_type(&env.types[env.identifiers[dep.identifier].type_])
@@ -2002,6 +2064,12 @@ impl<'a, 'e> DependencyCollectionContext<'a, 'e> {
     }
 
     fn visit_reassignment(&mut self, place: &Place, env: &mut Environment<'a>) {
+        // Unlike the TS implementation, hoist declarations of variables declared
+        // inside an earlier reactive scope when they are reassigned outside that
+        // scope; otherwise the binding stays block-scoped inside the earlier `if`
+        // guard and throws a `ReferenceError` at the reassignment site.
+        self.record_scope_declarations(place.identifier, env);
+
         let dep = ReactiveScopeDependency {
             identifier: place.identifier,
             reactive: place.reactive,

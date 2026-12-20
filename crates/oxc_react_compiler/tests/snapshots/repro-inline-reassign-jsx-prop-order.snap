@@ -1,0 +1,60 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/repro-inline-reassign-jsx-prop-order.jsx
+---
+import { c as _c } from "react/compiler-runtime";
+// @compilationMode:"infer"
+import { Stringify } from "shared-runtime";
+function Component(t0) {
+	const $ = _c(5);
+	const { n, list } = t0;
+	let pending = n;
+	const t1 = pending;
+	let t3;
+	if ($[0] !== list) {
+		t3 = list.map(_temp);
+		$[0] = list;
+		$[1] = t3;
+	} else {
+		t3 = $[1];
+	}
+	let t4;
+	if ($[2] !== pending || $[3] !== t3) {
+		t4 = <Stringify value={t1} next={pending = "done"} items={t3} />;
+		$[2] = pending;
+		$[3] = t3;
+		$[4] = t4;
+	} else {
+		t4 = $[4];
+	}
+	return t4;
+}
+function _temp(x) {
+	return x + 1;
+}
+const list = [1, 2];
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{
+		n: 1,
+		list
+	}],
+	sequentialRenders: [
+		{
+			n: 1,
+			list
+		},
+		{
+			n: 1,
+			list
+		},
+		{
+			n: 5,
+			list
+		},
+		{
+			n: 1,
+			list
+		}
+	]
+};

@@ -2366,16 +2366,28 @@ fn ox_emit_store<'a: 'ir, 'ir>(
                 rhs,
                 &cx.ast,
             );
-            if let Some(ref lvalue_place) = instr.lvalue {
+            if let Some(lvalue_place) = instr.lvalue {
+                let decl_id = cx.env.identifiers[lvalue_place.identifier].declaration_id;
                 let is_store_context = matches!(
                     &instr.value,
                     ReactiveValue::Instruction(InstructionValue::StoreContext { .. })
                 );
-                if !is_store_context {
-                    let decl_id = cx.env.identifiers[lvalue_place.identifier].declaration_id;
+                let same_declaration =
+                    |id: IdentifierId| cx.env.identifiers[id].declaration_id == decl_id;
+                let referenced_by_scope = cx.env.scopes.iter().any(|scope| {
+                    scope.dependencies.iter().any(|dep| same_declaration(dep.identifier))
+                        || scope.declarations.iter().any(|(id, _)| same_declaration(*id))
+                });
+                if !is_store_context && !referenced_by_scope {
                     cx.set_temp_value(decl_id, OxValue::Expression(expr));
                     return Ok(None);
                 }
+                // Unlike the TS implementation, also delegate reassigned stores
+                // whose promoted temporary is listed as a reactive scope dependency
+                // or declaration to `ox_codegen_instruction` (not only
+                // `StoreContext`), so the named temporary is declared before the
+                // scope guard reads it while non-scope inline reassignments stay
+                // in their original evaluation position.
                 let stmt = ox_codegen_instruction(cx, instr, OxValue::Expression(expr))?;
                 if matches!(stmt, oxc::Statement::EmptyStatement(_)) {
                     return Ok(None);
