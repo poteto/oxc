@@ -86,15 +86,31 @@ impl Default for Arguments {
     }
 }
 
+/// Maximum positional array/argument index tracked individually in `Arguments`.
+/// Widening shifted numeric indices at or beyond this bound into the unknown-key
+/// bucket (`None`) keeps the property-key lattice finite; paired with the
+/// monotonic worklist join in `infer_async_callable_contexts`, loop fixpoints
+/// such as `reversed = [item, ...reversed]` or repeated `.bind(...)` terminate.
+const MAX_TRACKED_ELEMENT_INDEX: usize = 32;
+
 impl Arguments {
     fn append(&mut self, other: &Self) {
         for (key, values) in &other.elements {
             let key = self.length.and_then(|offset| {
-                key.as_ref()?.parse::<usize>().ok()?.checked_add(offset).map(|i| i.to_string())
+                key.as_ref()?
+                    .parse::<usize>()
+                    .ok()?
+                    .checked_add(offset)
+                    .filter(|&index| index < MAX_TRACKED_ELEMENT_INDEX)
+                    .map(|index| index.to_string())
             });
             self.elements.entry(key).or_default().extend(values);
         }
-        self.length = self.length.zip(other.length).and_then(|(a, b)| a.checked_add(b));
+        self.length = self
+            .length
+            .zip(other.length)
+            .and_then(|(left, right)| left.checked_add(right))
+            .filter(|&length| length <= MAX_TRACKED_ELEMENT_INDEX);
     }
 
     fn merge(&mut self, other: &Self) -> bool {
@@ -2898,6 +2914,7 @@ pub(super) fn infer_async_callable_contexts(
         // Lowest-RPO BinaryHeap worklist so inner loops converge locally before
         // propagating downstream.
         let mut in_worklist = DenseBitSet::with_capacity(num_blocks);
+        let mut visits = vec![0usize; num_blocks];
         let mut worklist: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(num_blocks);
         for b_idx in 0..num_blocks {
             in_worklist.insert(b_idx);
@@ -2906,7 +2923,16 @@ pub(super) fn infer_async_callable_contexts(
 
         while let Some(Reverse(b_idx)) = worklist.pop() {
             in_worklist.remove(b_idx);
-            let state = process_block(b_idx, &states, &mut result);
+            let mut state = process_block(b_idx, &states, &mut result);
+            // A value that shifts through array slots can circulate between two
+            // descriptions forever; joining with the previous state makes the
+            // sequence ascending, so it converges.
+            visits[b_idx] += 1;
+            if visits[b_idx] > 2 * MAX_TRACKED_ELEMENT_INDEX
+                && let Some(previous) = &states[b_idx]
+            {
+                state.merge(previous);
+            }
             if states[b_idx].as_ref() != Some(&state) {
                 states[b_idx] = Some(state);
                 for &succ_idx in &block_succs[b_idx] {
