@@ -6,7 +6,7 @@ import { c as _c } from "react/compiler-runtime";
 function id<T,>(x: T): T {
 	return x;
 }
-export function Component(t0) {
+export function Component<T = string,>(t0) {
 	const $ = _c(4);
 	const { fn: t1 } = t0;
 	const fn = t1 === undefined ? id : t1;

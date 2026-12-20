@@ -25,6 +25,7 @@ use oxc_syntax::{
     identifier::is_identifier_name,
     keyword::is_reserved_keyword,
     scope::{ScopeFlags, ScopeId},
+    symbol::SymbolFlags,
 };
 
 use super::{
@@ -2778,28 +2779,45 @@ fn ox_build_function<'a>(
     )
 }
 
+/// Clone generic `type_parameters` from a function or arrow expression.
+fn ox_clone_expression_type_parameters<'a>(
+    ast: &AstBuilder<'a>,
+    expression: &Expression<'a>,
+) -> Option<ArenaBox<'a, TSTypeParameterDeclaration<'a>>> {
+    match expression {
+        Expression::FunctionExpression(function) => {
+            function.type_parameters.clone_in_with_semantic_ids(ast.allocator())
+        }
+        Expression::ArrowFunctionExpression(arrow) => {
+            arrow.type_parameters.clone_in_with_semantic_ids(ast.allocator())
+        }
+        _ => None,
+    }
+}
+
 /// Build the compiled replacement as an `Expression`, matching the original node
 /// kind (arrow vs function expression). Mirrors `build_compiled_expression_matching_kind`.
 fn ox_build_compiled_expression<'a>(
     ast: &AstBuilder<'a>,
     codegen: CodegenFunction<'a>,
     original_kind: OriginalFnKind,
+    type_parameters: Option<ArenaBox<'a, TSTypeParameterDeclaration<'a>>>,
 ) -> Expression<'a> {
     match original_kind {
         OriginalFnKind::ArrowFunctionExpression => Expression::new_arrow_function_expression(
             codegen.span.unwrap_or_default(),
             codegen.is_async,
-            None,
+            type_parameters,
             codegen.params,
             None,
             ArrowFunctionBody::FunctionBody(codegen.body),
             ast,
         ),
-        _ => Expression::FunctionExpression(ox_build_function(
-            ast,
-            codegen,
-            FunctionType::FunctionExpression,
-        )),
+        _ => {
+            let mut function = ox_build_function(ast, codegen, FunctionType::FunctionExpression);
+            function.type_parameters = type_parameters;
+            Expression::FunctionExpression(function)
+        }
     }
 }
 
@@ -2814,13 +2832,17 @@ fn ox_replace_function<'a>(
     // When the compiled function does not initialize a memo cache, the body is
     // left essentially intact, so the original TS signature (type parameters,
     // `this` parameter, return type, and per-parameter type annotations) is
-    // preserved. Functions that memoize drop these types, mirroring Babel.
+    // preserved. Functions that memoize drop parameter/return/`this` types,
+    // mirroring Babel.
+    //
+    // Unlike the TS implementation, always preserve `type_parameters` (`<T>`):
+    // codegen retains TypeScript casts/instantiations inside the body (`as T`,
+    // `satisfies T`), so dropping `<T>` would leave unresolved type references.
     let keep_types = codegen.memo_slots_used == 0;
     let mut params = codegen.params;
     if keep_types {
         copy_param_ts_metadata(ast.allocator(), &mut params, &func.params);
     } else {
-        func.type_parameters = None;
         func.return_type = None;
         func.this_param = None;
     }
@@ -2844,12 +2866,13 @@ fn ox_replace_arrow<'a>(
     arrow: &mut ArrowFunctionExpression<'a>,
     codegen: CodegenFunction<'a>,
 ) {
+    // Unlike the TS implementation, preserve `type_parameters` (`<T>`) when
+    // memoizing so TypeScript expressions in the body referencing `T` remain bound.
     let keep_types = codegen.memo_slots_used == 0;
     let mut params = codegen.params;
     if keep_types {
         copy_param_ts_metadata(ast.allocator(), &mut params, &arrow.params);
     } else {
-        arrow.type_parameters = None;
         arrow.return_type = None;
     }
     arrow.params = params;
@@ -3149,7 +3172,7 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for OxcVisitor<'a, '_> {
                         func.generator,
                         func.r#async,
                         false,
-                        None,
+                        func.type_parameters.clone_in_with_semantic_ids(ast.allocator()),
                         None,
                         func.params.clone_in_with_semantic_ids(ast.allocator()),
                         None,
@@ -3265,7 +3288,18 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for OxcVisitor<'a, '_> {
                     if let OxcVisitMode::InsertBefore { scope_id, decls } = &mut self.mode
                         && ox_declares_fn_with_scope(&stmts[i], *scope_id)
                     {
-                        stmts.splice(i..i, std::mem::take(decls));
+                        // Keep hoisted gating helpers ahead of any contiguous TS
+                        // overload signatures so overloads stay adjacent to their
+                        // implementation.
+                        let mut insert_index = i;
+                        if let Some(target_name) = ox_function_declaration_name(&stmts[i]) {
+                            while insert_index > 0
+                                && ox_is_ts_overload_for_name(&stmts[insert_index - 1], target_name)
+                            {
+                                insert_index -= 1;
+                            }
+                        }
+                        stmts.splice(insert_index..insert_index, std::mem::take(decls));
                         return;
                     }
                     oxc_ast_visit::walk_mut::walk_statement(self, &mut stmts[i]);
@@ -3399,7 +3433,9 @@ fn ox_apply_gated_conditional<'a>(
         None => return,
     };
 
-    let compiled_expr = ox_build_compiled_expression(ast, codegen_fn, original_kind);
+    let type_parameters = ox_clone_expression_type_parameters(ast, &original_expr);
+    let compiled_expr =
+        ox_build_compiled_expression(ast, codegen_fn, original_kind, type_parameters);
 
     if referenced_before_declaration {
         ox_apply_hoisted_gating(
@@ -3552,6 +3588,12 @@ fn ox_apply_hoisted_gating<'a>(
         mode: OxcVisitMode::InsertBefore { scope_id, decls },
     };
     oxc_ast_visit::VisitMut::visit_program(&mut visitor, program);
+    let OxcVisitMode::InsertBefore { decls, .. } = visitor.mode else { unreachable!() };
+    if !decls.is_empty() {
+        let old_body = std::mem::replace(&mut program.body, ArenaVec::new_in(ast));
+        program.body.extend(decls);
+        program.body.extend(old_body);
+    }
 }
 
 /// Clone the original function with scope `scope_id` as an `Expression`
@@ -3717,6 +3759,98 @@ fn ox_declared_fn_scope_id(stmt: &Statement<'_>) -> Option<ScopeId> {
 #[inline]
 fn ox_declares_fn_with_scope(stmt: &Statement<'_>, scope_id: ScopeId) -> bool {
     ox_declared_fn_scope_id(stmt) == Some(scope_id)
+}
+
+/// Name of the `FunctionDeclaration` in `statement` (bare, `export`, or `export default`).
+fn ox_function_declaration_name<'a>(statement: &'a Statement<'a>) -> Option<&'a str> {
+    match statement {
+        Statement::FunctionDeclaration(function) => {
+            function.id.as_ref().map(|identifier| identifier.name.as_str())
+        }
+        Statement::ExportDeclaration(export) => match &export.declaration {
+            Declaration::FunctionDeclaration(function) => {
+                function.id.as_ref().map(|identifier| identifier.name.as_str())
+            }
+            _ => None,
+        },
+        Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                function.id.as_ref().map(|identifier| identifier.name.as_str())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `statement` is a bodyless TypeScript function overload signature for `name`.
+fn ox_is_ts_overload_for_name(statement: &Statement<'_>, name: &str) -> bool {
+    let is_overload = |function: &Function<'_>| {
+        function.body.is_none()
+            && function.id.as_ref().is_some_and(|identifier| identifier.name == name)
+    };
+    match statement {
+        Statement::FunctionDeclaration(function) => is_overload(function),
+        Statement::ExportDeclaration(export) => {
+            matches!(&export.declaration, Declaration::FunctionDeclaration(function) if is_overload(function))
+        }
+        Statement::ExportDefaultDeclaration(export) => {
+            matches!(&export.declaration, ExportDefaultDeclarationKind::FunctionDeclaration(function) if is_overload(function))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a gated `FunctionDeclaration` must stay a `FunctionDeclaration`
+/// (via [`ox_apply_hoisted_gating`]) rather than being rewritten to
+/// `const Name = ...`.
+///
+/// Mirrors upstream's referenced-before-declaration check, and (unlike the TS
+/// implementation) also preserves `FunctionDeclaration` syntax when `const`
+/// would collide with TS overload signatures, a merged `namespace`, sloppy-mode
+/// duplicate `function`/`var`/parameter bindings, or Annex B single-statement
+/// `if (cond) function Name() {}`.
+fn needs_hoisted_gating_declaration(
+    function_node: &FunctionNode<'_, '_>,
+    function_scope_id: ScopeId,
+    semantic: &Semantic<'_>,
+) -> bool {
+    let FunctionNode::Function(function) = function_node else {
+        return false;
+    };
+    if !function.is_function_declaration() {
+        return false;
+    }
+    let Some(identifier) = &function.id else {
+        return false;
+    };
+    let Some(symbol) = identifier.symbol_id.get() else {
+        return false;
+    };
+    let scoping = semantic.scoping();
+    let nodes = semantic.nodes();
+
+    if scoping.get_resolved_references(symbol).any(|reference| {
+        nodes.get_node(reference.node_id()).kind().span().start < function.span.start
+    }) {
+        return true;
+    }
+
+    if scoping
+        .symbol_flags(symbol)
+        .intersects(SymbolFlags::ValueModule | SymbolFlags::NamespaceModule)
+    {
+        return true;
+    }
+
+    let conflicting = SymbolFlags::Value | SymbolFlags::NamespaceModule;
+    if scoping.symbol_redeclarations(symbol).iter().any(|redeclaration| {
+        redeclaration.span != identifier.span && redeclaration.flags.intersects(conflicting)
+    }) {
+        return true;
+    }
+
+    matches!(nodes.parent_kind(scoping.get_node_id(function_scope_id)), AstKind::IfStatement(_))
 }
 
 /// Insert import declarations into the oxc program. Mirrors `add_imports_to_program`
@@ -4106,13 +4240,11 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
             };
             let referenced_before_declaration = if gating.is_some() {
                 has_any_gating = true;
-                matches!(&cf.source.fn_node,
-                    FunctionNode::Function(function) if function.is_function_declaration()
-                    && function.id.as_ref().and_then(|id| id.symbol_id.get()).is_some_and(|symbol| {
-                        semantic.scoping().get_resolved_references(symbol).any(|reference| {
-                            semantic.nodes().get_node(reference.node_id()).kind().span().start < function.span.start
-                        })
-                    }))
+                needs_hoisted_gating_declaration(
+                    &cf.source.fn_node,
+                    cf.source.fn_scope_id,
+                    semantic,
+                )
             } else {
                 false
             };
