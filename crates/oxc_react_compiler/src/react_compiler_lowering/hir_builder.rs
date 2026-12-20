@@ -382,6 +382,17 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
         new_block(id, kind)
     }
 
+    /// Switch the active block to `block` and return the previous active block.
+    pub fn swap_current(&mut self, block: WipBlock) -> WipBlock {
+        std::mem::replace(&mut self.current, block)
+    }
+
+    /// Complete the current active block with `terminal` and restore `previous` as active.
+    pub fn finish_entered_block(&mut self, previous: WipBlock, terminal: Terminal<'a>) {
+        let completed = std::mem::replace(&mut self.current, previous);
+        self.complete_block(completed, terminal);
+    }
+
     /// Like `enter_reserved`, but the closure returns a `Result<Terminal, OxcDiagnostic>`.
     pub fn try_enter_reserved(
         &mut self,
