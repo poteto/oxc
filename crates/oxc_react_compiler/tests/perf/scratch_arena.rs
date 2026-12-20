@@ -8,15 +8,7 @@
 //! - Repeated multi-component compilations reuse the thread-local scratch workspace without
 //!   per-function arena chunk churn or stale state leakage.
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    fmt::Write as _,
-    sync::{
-        Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
 use oxc_codegen::Codegen;
@@ -28,110 +20,7 @@ use oxc_react_compiler::{
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
-static SYSTEM: System = System;
-static SERIAL_LOCK: Mutex<()> = Mutex::new(());
-static ACTIVE_COUNTERS: AtomicUsize = AtomicUsize::new(0);
-
-const LARGE_ALLOC_THRESHOLD: usize = 32 * 1024;
-
-thread_local! {
-    static THREAD_COUNTING: Cell<bool> = const { Cell::new(false) };
-    static THREAD_LARGE_ALLOC_OPS: Cell<usize> = const { Cell::new(0) };
-    static THREAD_PEAK_LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
-    static THREAD_LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAlloc;
-
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
-
-#[inline]
-fn record_alloc(bytes: usize) {
-    if ACTIVE_COUNTERS.load(Ordering::Relaxed) != 0 {
-        let _ = THREAD_COUNTING.try_with(|active| {
-            if active.get() {
-                if bytes >= LARGE_ALLOC_THRESHOLD {
-                    let _ = THREAD_LARGE_ALLOC_OPS.try_with(|n| n.set(n.get().saturating_add(1)));
-                }
-                let _ = THREAD_LIVE_BYTES.try_with(|live| {
-                    let next = live.get().saturating_add(bytes);
-                    live.set(next);
-                    let _ = THREAD_PEAK_LIVE_BYTES.try_with(|peak| {
-                        if next > peak.get() {
-                            peak.set(next);
-                        }
-                    });
-                });
-            }
-        });
-    }
-}
-
-#[inline]
-fn record_dealloc(bytes: usize) {
-    if ACTIVE_COUNTERS.load(Ordering::Relaxed) != 0 {
-        let _ = THREAD_COUNTING.try_with(|active| {
-            if active.get() {
-                let _ =
-                    THREAD_LIVE_BYTES.try_with(|live| live.set(live.get().saturating_sub(bytes)));
-            }
-        });
-    }
-}
-
-// SAFETY: Every method delegates directly to `std::alloc::System` with identical
-// arguments and preconditions; `const`-initialized TLS updates never allocate or unwind.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants.
-        unsafe { SYSTEM.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record_dealloc(layout.size());
-        // SAFETY: Caller upholds `GlobalAlloc::dealloc` layout invariants.
-        unsafe { SYSTEM.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_dealloc(layout.size());
-        record_alloc(new_size);
-        // SAFETY: Caller upholds `GlobalAlloc::realloc` layout invariants.
-        unsafe { SYSTEM.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants.
-        unsafe { SYSTEM.alloc_zeroed(layout) }
-    }
-}
-
-struct CountGuard;
-
-impl CountGuard {
-    fn start() -> Self {
-        THREAD_LARGE_ALLOC_OPS.with(|n| n.set(0));
-        THREAD_LIVE_BYTES.with(|n| n.set(0));
-        THREAD_PEAK_LIVE_BYTES.with(|n| n.set(0));
-        ACTIVE_COUNTERS.fetch_add(1, Ordering::SeqCst);
-        THREAD_COUNTING.with(|active| active.set(true));
-        Self
-    }
-
-    fn snapshot(&self) -> (usize, usize) {
-        (THREAD_LARGE_ALLOC_OPS.with(Cell::get), THREAD_PEAK_LIVE_BYTES.with(Cell::get))
-    }
-}
-
-impl Drop for CountGuard {
-    fn drop(&mut self) {
-        THREAD_COUNTING.with(|active| active.set(false));
-        ACTIVE_COUNTERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+use super::allocator::{CountGuard, LARGE_ALLOCATION_THRESHOLD, SYSTEM, warm_up_statics};
 
 fn gen_multi_component(count: usize) -> String {
     let mut s = String::with_capacity(count * 260);
@@ -188,6 +77,7 @@ struct CompileRun {
 }
 
 fn run_compile_measure(source: &str) -> CompileRun {
+    warm_up_statics();
     let allocator = Allocator::new_in_parent(&SYSTEM);
     let st = SourceType::tsx().with_module(true);
     let parsed = Source::from_str(source, st, &allocator).parse();
@@ -211,7 +101,7 @@ fn run_compile_measure(source: &str) -> CompileRun {
         }
         CompileResult::Success { output: None, .. } | CompileResult::Fatal { .. } => false,
     };
-    let (large_alloc_ops, peak_live_bytes) = guard.snapshot();
+    let metrics = guard.metrics();
     drop(guard);
     let after = allocator.used_bytes();
     assert!(transformed, "expected multi-component fixture to compile");
@@ -220,15 +110,13 @@ fn run_compile_measure(source: &str) -> CompileRun {
     CompileRun {
         code,
         arena_delta_bytes: after.saturating_sub(before),
-        large_alloc_ops,
-        peak_live_bytes,
+        large_alloc_ops: metrics.large_ops,
+        peak_live_bytes: metrics.peak_live_bytes,
     }
 }
 
 #[test]
 fn lint_zero_caller_ast_arena_growth() {
-    let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-
     let valid_source = gen_multi_component(8);
     let (delta_default, _) = run_lint_measure_arena(&valid_source, lint_options(true));
     assert_eq!(
@@ -273,8 +161,6 @@ fn lint_zero_caller_ast_arena_growth() {
 
 #[test]
 fn compile_multi_component_bounded_caller_arena_and_scratch_reuse() {
-    let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-
     let source_20 = gen_multi_component(20);
     let source_40 = gen_multi_component(40);
 
@@ -306,13 +192,13 @@ fn compile_multi_component_bounded_caller_arena_and_scratch_reuse() {
         second_20.large_alloc_ops <= 2,
         "expected steady-state 20-component compile to reuse scratch chunks (got {} allocations >= {} B)",
         second_20.large_alloc_ops,
-        LARGE_ALLOC_THRESHOLD,
+        LARGE_ALLOCATION_THRESHOLD,
     );
     assert!(
         run_40.large_alloc_ops <= 4,
         "expected steady-state 40-component compile to reuse scratch chunks (got {} allocations >= {} B)",
         run_40.large_alloc_ops,
-        LARGE_ALLOC_THRESHOLD,
+        LARGE_ALLOCATION_THRESHOLD,
     );
 
     // Peak live heap during compiling 40 components must remain bounded (no accumulation of

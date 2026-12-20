@@ -6,15 +6,7 @@
 //! `Allocator::used_bytes()` without polluting system heap allocation counts.
 //! Zero wall-clock timers are used anywhere in this file.
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    fmt::Write as _,
-    sync::{
-        Mutex, Once, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{ClassElement, Declaration, Expression, Statement};
@@ -24,101 +16,13 @@ use oxc_react_compiler::{CompileResult, GatingConfig, PluginOptions, compile};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
-static SYSTEM: System = System;
-static SERIAL_LOCK: Mutex<()> = Mutex::new(());
-static WARMUP_ONCE: Once = Once::new();
-static ACTIVE_COUNTERS: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    static THREAD_COUNTING: Cell<bool> = const { Cell::new(false) };
-    static THREAD_ALLOC_OPS: Cell<usize> = const { Cell::new(0) };
-    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAlloc;
-
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
-
-#[inline]
-fn record_thread_alloc(bytes: usize) {
-    if ACTIVE_COUNTERS.load(Ordering::Relaxed) != 0 {
-        let _ = THREAD_COUNTING.try_with(|active| {
-            if active.get() {
-                let _ = THREAD_ALLOC_OPS.try_with(|ops| ops.set(ops.get().saturating_add(1)));
-                let _ = THREAD_ALLOC_BYTES
-                    .try_with(|total| total.set(total.get().saturating_add(bytes)));
-            }
-        });
-    }
-}
-
-// SAFETY: Every method delegates directly to `std::alloc::System` with identical
-// arguments and preconditions; `const`-initialized TLS updates never allocate or unwind.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_thread_alloc(layout.size());
-        // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants.
-        unsafe { SYSTEM.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: Caller upholds `GlobalAlloc::dealloc` invariants.
-        unsafe { SYSTEM.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_thread_alloc(new_size);
-        // SAFETY: Caller upholds `GlobalAlloc::realloc` invariants.
-        unsafe { SYSTEM.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_thread_alloc(layout.size());
-        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants.
-        unsafe { SYSTEM.alloc_zeroed(layout) }
-    }
-}
-
-struct CountGuard;
-
-impl CountGuard {
-    fn start() -> Self {
-        THREAD_ALLOC_OPS.with(|ops| ops.set(0));
-        THREAD_ALLOC_BYTES.with(|bytes| bytes.set(0));
-        ACTIVE_COUNTERS.fetch_add(1, Ordering::SeqCst);
-        THREAD_COUNTING.with(|active| active.set(true));
-        Self
-    }
-
-    fn snapshot(&self) -> (usize, usize) {
-        (THREAD_ALLOC_OPS.with(Cell::get), THREAD_ALLOC_BYTES.with(Cell::get))
-    }
-}
-
-impl Drop for CountGuard {
-    fn drop(&mut self) {
-        THREAD_COUNTING.with(|active| active.set(false));
-        ACTIVE_COUNTERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+use super::allocator::{CountGuard, SYSTEM, ratio, warm_up_statics};
 
 #[derive(Debug, Clone, Copy)]
 struct CompileMetrics {
     heap_ops: usize,
     heap_bytes: usize,
     arena_delta_bytes: usize,
-}
-
-fn warm_up_statics() {
-    WARMUP_ONCE.call_once(|| {
-        let allocator = Allocator::new_in_parent(&SYSTEM);
-        let src = "export function Warmup(props: any) { return <div>{props.a}</div>; }";
-        let parsed = Source::from_str(src, SourceType::tsx().with_module(true), &allocator).parse();
-        let semantic =
-            SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
-        let _ = compile(&parsed.program, &semantic, &allocator, PluginOptions::default());
-    });
 }
 
 fn measure_compile_and_transform(
@@ -134,7 +38,7 @@ fn measure_compile_and_transform(
     let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
 
     let arena_before = allocator.used_bytes();
-    let (heap_ops, heap_bytes) = {
+    let metrics = {
         let guard = CountGuard::start();
         let result = compile(&program, &semantic, &allocator, options);
         let output = match result {
@@ -151,7 +55,7 @@ fn measure_compile_and_transform(
         };
         drop(semantic);
         output.transform(&mut program);
-        guard.snapshot()
+        guard.metrics()
     };
     let arena_delta_bytes = allocator.used_bytes().saturating_sub(arena_before);
     let code = Codegen::new().build(&program).code;
@@ -165,12 +69,14 @@ fn measure_compile_and_transform(
         reparsed.diagnostics
     );
 
-    (CompileMetrics { heap_ops, heap_bytes, arena_delta_bytes }, code)
-}
-
-#[expect(clippy::cast_precision_loss)]
-fn ratio(large: usize, small: usize) -> f64 {
-    (large as f64) / (small.max(1) as f64)
+    (
+        CompileMetrics {
+            heap_ops: metrics.heap_ops,
+            heap_bytes: metrics.heap_bytes,
+            arena_delta_bytes,
+        },
+        code,
+    )
 }
 
 /// Deeply nested JSX tree of `depth` elements: each level's child is a single-use
@@ -246,7 +152,6 @@ fn gen_mixed_module_with_decoys(plain_count: usize) -> String {
 
 #[test]
 fn perf_codegen_deep_jsx_bounded_allocations() {
-    let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::tsx().with_module(true);
 
     let (small, code_small) =
@@ -276,7 +181,6 @@ fn perf_codegen_deep_jsx_bounded_allocations() {
 
 #[test]
 fn perf_codegen_multi_scope_jsx_bounded_heap_and_arena() {
-    let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let st = SourceType::tsx().with_module(true);
 
     let (small, _) =
@@ -306,7 +210,6 @@ fn perf_codegen_multi_scope_jsx_bounded_heap_and_arena() {
 
 #[test]
 fn perf_transform_span_pruned_skips_unrelated_functions() {
-    let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     warm_up_statics();
     let st = SourceType::tsx().with_module(true);
     let source = gen_mixed_module_with_decoys(200);
@@ -379,11 +282,12 @@ fn perf_transform_span_pruned_skips_unrelated_functions() {
         _ => panic!("expected DecoyClass export"),
     }
 
-    let (xform_ops, xform_bytes) = {
+    let transform_metrics = {
         let guard = CountGuard::start();
         output.transform(&mut program);
-        guard.snapshot()
+        guard.metrics()
     };
+    let (xform_ops, xform_bytes) = (transform_metrics.heap_ops, transform_metrics.heap_bytes);
 
     let code = Codegen::new().build(&program).code;
 
@@ -432,7 +336,6 @@ fn perf_transform_span_pruned_skips_unrelated_functions() {
 
 #[test]
 fn perf_transform_gated_single_clone_and_filtered_imports() {
-    let _lock = SERIAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     warm_up_statics();
     let st = SourceType::tsx().with_module(true);
 
@@ -471,11 +374,12 @@ fn perf_transform_gated_single_clone_and_filtered_imports() {
     drop(semantic);
 
     let arena_before_xform = allocator.used_bytes();
-    let (xform_ops, xform_bytes) = {
+    let transform_metrics = {
         let guard = CountGuard::start();
         output.transform(&mut program);
-        guard.snapshot()
+        guard.metrics()
     };
+    let (xform_ops, xform_bytes) = (transform_metrics.heap_ops, transform_metrics.heap_bytes);
     let xform_arena_delta = allocator.used_bytes().saturating_sub(arena_before_xform);
 
     let code = Codegen::new().build(&program).code;
