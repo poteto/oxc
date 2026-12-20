@@ -234,7 +234,7 @@ fn is_component_name(name: &str) -> bool {
 /// Check if an expression is a hook call (identifier with hook name, or
 /// member expression `PascalCase.useHook`).
 fn expr_is_hook(expr: &Expression) -> bool {
-    match expr {
+    match expr.without_parentheses() {
         Expression::Identifier(id) => is_hook_name(&id.name),
         Expression::StaticMemberExpression(member) => {
             // Property must be a hook name
@@ -242,7 +242,7 @@ fn expr_is_hook(expr: &Expression) -> bool {
                 return false;
             }
             // Object must be a PascalCase identifier
-            if let Expression::Identifier(obj) = &member.object {
+            if let Expression::Identifier(obj) = member.object.without_parentheses() {
                 obj.name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             } else {
                 false
@@ -257,7 +257,7 @@ fn expr_is_hook(expr: &Expression) -> bool {
 /// `CallExpression` inside a `ChainExpression` was a regular call (before the
 /// first `?.`, hook-checkable) or an optional call (not a hook).
 fn expr_contains_optional(expr: &Expression) -> bool {
-    match expr {
+    match expr.without_parentheses() {
         Expression::CallExpression(c) => c.optional || expr_contains_optional(&c.callee),
         Expression::StaticMemberExpression(m) => m.optional || expr_contains_optional(&m.object),
         Expression::ComputedMemberExpression(m) => m.optional || expr_contains_optional(&m.object),
@@ -991,7 +991,7 @@ fn get_component_or_hook_like(
 /// Extract the callee name from a CallExpression if it's a React API call
 /// (forwardRef, memo, React.forwardRef, React.memo).
 pub fn react_wrapper_callee_name<'ast>(callee: &Expression<'ast>) -> Option<&'ast str> {
-    match callee {
+    match callee.without_parentheses() {
         Expression::Identifier(id) => {
             if id.name == "forwardRef" || id.name == "memo" {
                 Some(id.name.as_str())
@@ -1000,7 +1000,7 @@ pub fn react_wrapper_callee_name<'ast>(callee: &Expression<'ast>) -> Option<&'as
             }
         }
         Expression::StaticMemberExpression(member) => {
-            if let Expression::Identifier(obj) = &member.object
+            if let Expression::Identifier(obj) = member.object.without_parentheses()
                 && obj.name == "React"
                 && (member.property.name == "forwardRef" || member.property.name == "memo")
             {
@@ -1573,7 +1573,7 @@ fn has_callable_hook_unicode_escape(bytes: &[u8]) -> bool {
                 break;
             }
         }
-        while end < bytes.len() && is_ascii_js_whitespace(bytes[end]) {
+        while end < bytes.len() && (is_ascii_js_whitespace(bytes[end]) || bytes[end] == b')') {
             end += 1;
         }
         if let Some(&after) = bytes.get(end)
@@ -1611,7 +1611,10 @@ fn is_candidate_hook_call_at(bytes: &[u8], pos: usize) -> bool {
             break;
         }
     }
-    while end < bytes.len() && is_ascii_js_whitespace(bytes[end]) {
+    // Allow closing parentheses between the hook name and `(` / `<` / `/` so
+    // parenthesized hook callees like `(useState)()` and `(React.useState)()`
+    // are never rejected by the prefilter.
+    while end < bytes.len() && (is_ascii_js_whitespace(bytes[end]) || bytes[end] == b')') {
         end += 1;
     }
     let Some(&after) = bytes.get(end) else {
