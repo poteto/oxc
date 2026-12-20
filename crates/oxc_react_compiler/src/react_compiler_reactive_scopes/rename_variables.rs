@@ -151,7 +151,14 @@ impl<'a> Scopes<'a> {
                     break Ident::from_str_in(cand, &env.allocator);
                 }
             }
-        } else if !self.is_taken(original_value) {
+        } else if !self.is_taken(original_value)
+            && !is_forbidden_lexical_binding_name(original_value)
+        {
+            // Unlike the TS implementation, disallow `let` as an unrenamed local
+            // binding: ECMAScript forbids `let` in `LexicalDeclaration`
+            // (`let`/`const`) even in sloppy mode, while HIR lowers sloppy-mode
+            // destructured/defaulted/rest parameters (`({ let }) => let`,
+            // `(...let) => let`) to `let`/`const`.
             original_ident
         } else {
             let prev = self.suffix_counters.get(original_value).copied();
@@ -209,6 +216,33 @@ impl<'a> Scopes<'a> {
             }
         }
     }
+
+    fn preserve_self_binding_if_forbidden_lexical(
+        &mut self,
+        identifier_id: IdentifierId,
+        env: &Environment<'a>,
+    ) {
+        let identifier = &env.identifiers[identifier_id];
+        if let Some(original_name) = identifier.name
+            && is_forbidden_lexical_binding_name(original_name.value())
+        {
+            let name = match original_name {
+                IdentifierName::Named(value) | IdentifierName::Promoted(value) => value,
+            };
+            self.seen.insert(identifier.declaration_id, IdentifierName::Named(name));
+            if self.active_names.insert(name) {
+                self.scope_entries.push(name);
+            }
+            self.names.insert(name);
+        }
+    }
+}
+
+/// Returns true for binding names forbidden in `let`/`const` declarations even
+/// in sloppy mode (ECMA-262 14.3.1.1: BoundNames of LexicalDeclaration must not
+/// contain `"let"`).
+fn is_forbidden_lexical_binding_name(name: &str) -> bool {
+    name == "let"
 }
 
 // =============================================================================
@@ -321,6 +355,9 @@ fn rename_variables_impl<'a>(
     scopes: &mut Scopes<'a>,
 ) {
     scopes.enter();
+    if let Some(self_binding) = &func.self_binding {
+        scopes.preserve_self_binding_if_forbidden_lexical(self_binding.identifier, visitor.env);
+    }
     for param in &func.params {
         let place = match param {
             ParamPattern::Place(p) => p,
