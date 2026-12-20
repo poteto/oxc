@@ -1102,6 +1102,25 @@ impl<'a, 'b, 'h> Driver<'a, 'b, 'h> {
                 // TS: visitValueBlock(init.fallthrough, span) — does NOT propagate fallthrough
                 let init = self.visit_value_block_terminal(&terminal)?;
                 let init_fallthrough = init.fallthrough;
+                // Unlike the TS implementation, a value terminal at the end of a value
+                // block (such as a `for`-update sequence expression `x = x + (c ? 1 : 2), x`)
+                // can leave an empty fallthrough `Goto` block when the trailing unnamed-
+                // temporary load is elided. Mirror the `MaybeThrow` arm above and return
+                // `init` directly instead of failing with `empty_goto`.
+                let fallthrough_block = self.cx.block(init_fallthrough);
+                if fallthrough_block.instructions.is_empty()
+                    && matches!(fallthrough_block.terminal, Terminal::Goto { .. })
+                {
+                    return Ok(self.wrap_with_sequence(
+                        &instructions,
+                        ValueBlockResult {
+                            block: init_fallthrough,
+                            place: init.place,
+                            value: init.value,
+                            id: init.id,
+                        },
+                    ));
+                }
                 let init_instr = ReactiveInstruction {
                     id: init.id,
                     lvalue: Some(init.place),
