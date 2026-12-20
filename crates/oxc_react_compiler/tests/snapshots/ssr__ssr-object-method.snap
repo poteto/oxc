@@ -1,0 +1,16 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/ssr/ssr-object-method.js
+---
+// @outputMode:"ssr"
+function Component(t0) {
+	const { x } = t0;
+	const o = { m() {
+		return x + 1;
+	} };
+	return <div>{o.m()}</div>;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{ x: 41 }]
+};

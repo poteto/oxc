@@ -418,7 +418,10 @@ fn run_compile_fn<'a: 'ir, 'ir, const EMIT: bool>(
         align_method_call_scopes(&mut hir, env);
     }
 
-    if env.all_fn_features.contains(HirFeatures::HAS_OBJECT_METHOD) {
+    // Unlike the TS implementation, skip `align_object_method_scopes` when
+    // memoization is disabled (SSR mode): `infer_reactive_scope_variables` is
+    // skipped above, so object expressions and object methods have no scopes.
+    if env.enable_memoization() && env.all_fn_features.contains(HirFeatures::HAS_OBJECT_METHOD) {
         align_object_method_scopes(&mut hir, env);
     }
 
