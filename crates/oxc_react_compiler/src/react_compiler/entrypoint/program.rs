@@ -22,7 +22,7 @@ use oxc_semantic::{AstNodes, NodeId, Scoping, Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SPAN, SourceType, Span};
 use oxc_str::Ident;
 use oxc_syntax::{
-    identifier::is_identifier_name,
+    identifier::{is_identifier_name, is_identifier_part_ascii},
     keyword::is_reserved_keyword,
     scope::{ScopeFlags, ScopeId},
 };
@@ -1498,22 +1498,12 @@ impl<'src> HookCallChecker<'src> {
 
 #[inline]
 fn is_js_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+    !b.is_ascii() || is_identifier_part_ascii(char::from(b))
 }
 
 #[inline]
 fn is_ascii_js_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
-}
-
-#[inline]
-fn hex_digit_value(b: u8) -> Option<u32> {
-    match b {
-        b'0'..=b'9' => Some(u32::from(b - b'0')),
-        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
-        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
-        _ => None,
-    }
 }
 
 /// Decode a JS `\uXXXX` or `\u{...}` unicode escape starting at `slash_u_pos`,
@@ -1530,7 +1520,7 @@ fn decode_unicode_escape(bytes: &[u8], slash_u_pos: usize) -> Option<(u32, usize
             if b == b'}' {
                 return (digits > 0).then_some((val, i + 1));
             }
-            let d = hex_digit_value(b)?;
+            let d = char::from(b).to_digit(16)?;
             val = (val << 4) | d;
             if val > 0x10_FFFF {
                 return None;
@@ -1543,7 +1533,7 @@ fn decode_unicode_escape(bytes: &[u8], slash_u_pos: usize) -> Option<(u32, usize
         let slice = bytes.get(slash_u_pos + 2..slash_u_pos + 6)?;
         let mut val = 0u32;
         for &b in slice {
-            val = (val << 4) | hex_digit_value(b)?;
+            val = (val << 4) | char::from(b).to_digit(16)?;
         }
         Some((val, slash_u_pos + 6))
     }
@@ -1594,7 +1584,7 @@ fn is_candidate_hook_call_at(bytes: &[u8], pos: usize) -> bool {
     if !(fourth.is_ascii_uppercase() || fourth.is_ascii_digit()) {
         return false;
     }
-    if pos > 0 && bytes[pos - 1] < 0x80 && is_js_ident_byte(bytes[pos - 1]) {
+    if pos > 0 && bytes[pos - 1].is_ascii() && is_js_ident_byte(bytes[pos - 1]) {
         return false;
     }
 
