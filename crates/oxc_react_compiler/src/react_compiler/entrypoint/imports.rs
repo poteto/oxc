@@ -9,7 +9,9 @@ use std::borrow::Cow;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{ImportDeclarationSpecifier, Program, Statement};
+use oxc_ast::ast::{
+    BindingPattern, Expression, ImportDeclarationSpecifier, Program, PropertyKey, Statement,
+};
 use oxc_diagnostics::Diagnostics;
 use oxc_str::{CompactStr, Ident, format_ident};
 
@@ -272,26 +274,91 @@ pub fn validate_restricted_imports(
     if diagnostics.is_empty() { None } else { Some(diagnostics) }
 }
 
-/// Whether the program already imports the `c` memo-cache helper from `module_name`
-/// — i.e. the file has already been compiled and must be skipped.
+/// Whether the program already imports or requires the `c` memo-cache helper
+/// from `module_name` — i.e. the file has already been compiled and must be skipped.
 pub fn has_memo_cache_function_import(program: &Program, module_name: &str) -> bool {
-    for stmt in &program.body {
-        if let Statement::ImportDeclaration(import) = stmt
-            && import.source.value == module_name
-            && import.import_kind.is_value()
-            && let Some(specifiers) = &import.specifiers
-        {
-            for specifier in specifiers {
-                if let ImportDeclarationSpecifier::ImportSpecifier(data) = specifier
-                    && data.import_kind.is_value()
-                    && data.imported.name() == "c"
-                {
-                    return true;
+    for statement in &program.body {
+        match statement {
+            Statement::ImportDeclaration(import)
+                if import.source.value == module_name
+                    && import.import_kind.is_value()
+                    && let Some(specifiers) = &import.specifiers =>
+            {
+                for specifier in specifiers {
+                    if let ImportDeclarationSpecifier::ImportSpecifier(data) = specifier
+                        && data.import_kind.is_value()
+                        && data.imported.name() == "c"
+                    {
+                        return true;
+                    }
                 }
             }
+            // Unlike the TS implementation, also recognize CommonJS
+            // `const { c: _c } = require("<runtime>")` (and `require("<runtime>").c`)
+            // emitted by `ox_add_imports_to_program` in script/CJS mode so
+            // double-compiling a CommonJS file does not wrap `_c(...)` inside `if`.
+            Statement::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    let Some(init) = &declarator.init else {
+                        continue;
+                    };
+                    let init = init.without_parentheses();
+                    if is_require_of_module(init, module_name)
+                        && let BindingPattern::ObjectPattern(object) = &declarator.id
+                    {
+                        for property in &object.properties {
+                            let is_c = match &property.key {
+                                PropertyKey::StaticIdentifier(identifier) => identifier.name == "c",
+                                PropertyKey::StringLiteral(literal) => literal.value == "c",
+                                _ => false,
+                            };
+                            if is_c {
+                                return true;
+                            }
+                        }
+                    } else if is_require_member_c(init, module_name) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     false
+}
+
+fn is_require_of_module(expression: &Expression<'_>, module_name: &str) -> bool {
+    let Expression::CallExpression(call) = expression else {
+        return false;
+    };
+    let is_require = matches!(
+        call.callee.without_parentheses(),
+        Expression::Identifier(identifier) if identifier.name == "require"
+    );
+    is_require
+        && call.arguments.len() == 1
+        && call.arguments[0].as_expression().is_some_and(|argument| {
+            matches!(
+                argument.without_parentheses(),
+                Expression::StringLiteral(literal) if literal.value == module_name
+            )
+        })
+}
+
+fn is_require_member_c(expression: &Expression<'_>, module_name: &str) -> bool {
+    match expression {
+        Expression::StaticMemberExpression(member) => {
+            member.property.name == "c"
+                && is_require_of_module(member.object.without_parentheses(), module_name)
+        }
+        Expression::ComputedMemberExpression(member) => {
+            matches!(
+                member.expression.without_parentheses(),
+                Expression::StringLiteral(literal) if literal.value == "c"
+            ) && is_require_of_module(member.object.without_parentheses(), module_name)
+        }
+        _ => false,
+    }
 }
 
 /// Check if a name follows the React hook naming convention (use[A-Z0-9]...).

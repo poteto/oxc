@@ -1903,6 +1903,30 @@ fn discover_candidate_scopes(
             }
         }
 
+        // Unlike the TS implementation, skip non-exported compiler-outlined
+        // `_temp` / `_temp<N>` helper declarations in `all` mode (unless
+        // explicitly opted in via directive) so double-compiling a 0-memo-slot
+        // file in `all` mode does not inject `_c(...)` hooks into outlined
+        // callbacks.
+        if is_all_mode
+            && original_kind == OriginalFnKind::FunctionDeclaration
+            && decl_name.is_some_and(is_compiler_outlined_temp_name)
+            && !matches!(
+                nodes.parent_kind(node_id),
+                AstKind::ExportDeclaration(_) | AstKind::ExportDefaultDeclaration(_)
+            )
+            && (body_directives.is_empty()
+                || !matches!(
+                    try_find_directive_enabling_memoization(body_directives, opts),
+                    Ok(Some(_))
+                ))
+        {
+            if fn_span.end > fn_span.start {
+                skip_span = Some(fn_span);
+            }
+            continue;
+        }
+
         if is_directive_only_mode && body_directives.is_empty() {
             continue;
         }
@@ -2095,6 +2119,15 @@ fn discover_candidate_scopes(
     }
 
     candidates
+}
+
+/// Whether `name` matches a compiler-outlined anonymous callback helper
+/// (`_temp`, `_temp2`, ...).
+fn is_compiler_outlined_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("_temp") else {
+        return false;
+    };
+    rest.is_empty() || rest.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Safely recovers `&'b Function<'ast>` / `&'b ArrowFunctionExpression<'ast>`
